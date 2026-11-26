@@ -27,7 +27,7 @@ def _read_clean(path: Path) -> str:
 
 
 def _extract_scalar(clean_text: str, key: str) -> str | None:
-    match = re.search(rf"(?m)^\s*{re.escape(key)}\s+([^;\n]+);", clean_text)
+    match = re.search(rf"(?<![\w.-]){re.escape(key)}\s+([^;{{}}\n]+);", clean_text)
     return match.group(1).strip().strip("\"'") if match else None
 
 
@@ -43,7 +43,7 @@ def _extract_float(clean_text: str, key: str) -> float | None:
 
 
 def _extract_braced_block(text: str, name: str) -> str | None:
-    pattern = re.compile(rf"(?m)(?:^|\s){re.escape(name)}\s*\{{")
+    pattern = re.compile(rf"(?<![\w.-]){re.escape(name)}\s*\{{")
     match = pattern.search(text)
     if not match:
         return None
@@ -88,7 +88,7 @@ def _iter_top_braced_blocks(text: str) -> list[tuple[str, str]]:
 
 
 def _extract_paren_block(text: str, name: str) -> str | None:
-    pattern = re.compile(rf"(?m)(?:^|\s){re.escape(name)}\s*\(")
+    pattern = re.compile(rf"(?<![\w.-]){re.escape(name)}\s*\(")
     match = pattern.search(text)
     if not match:
         return None
@@ -265,12 +265,33 @@ def preflight_blast_case(case_path: str | Path) -> dict[str, Any]:
     det_points: list[tuple[float, float, float]] = []
     if phase_path.is_file():
         phase_txt = _read_clean(phase_path)
-        eos = _extract_scalar(phase_txt, "equationOfState") or ("JWL" if "JWL" in phase_txt else None)
+        has_jwl = bool(re.search(r"\bequationOfState\s+JWL\b", phase_txt))
+        eos = "JWL" if has_jwl else (_extract_scalar(phase_txt, "equationOfState") or ("JWL" if "JWL" in phase_txt else None))
         act = _extract_scalar(phase_txt, "activationModel")
-        jwl_vals = {k: _extract_float(phase_txt, k) for k in ("rho0", "e0", "A", "B", "R1", "R2", "omega")}
-        det_block = _extract_paren_block(phase_txt, "detonationPoints") or ""
-        for m in re.finditer(r"\(\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*\)", det_block):
-            det_points.append((float(m.group(1)), float(m.group(2)), float(m.group(3))))
+        prod_blk = _extract_braced_block(phase_txt, "products") or phase_txt
+        init_blk = _extract_braced_block(phase_txt, "initiation") or ""
+        e0_val = _extract_float(phase_txt, "e0")
+        if e0_val is None:
+            e0_val = _extract_float(init_blk or phase_txt, "E0")
+        jwl_vals = {
+            "rho0": _extract_float(prod_blk, "rho0") if _extract_float(prod_blk, "rho0") is not None else _extract_float(phase_txt, "rho0"),
+            "e0": e0_val,
+            "A": _extract_float(prod_blk, "A"),
+            "B": _extract_float(prod_blk, "B"),
+            "R1": _extract_float(prod_blk, "R1"),
+            "R2": _extract_float(prod_blk, "R2"),
+            "omega": _extract_float(prod_blk, "omega"),
+        }
+        det_sources = [
+            _extract_paren_block(phase_txt, "detonationPoints") or "",
+            _extract_paren_block(init_blk, "points") or "",
+        ]
+        vec_re = r"\(\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*\)"
+        for src_blk in det_sources:
+            for m in re.finditer(vec_re, src_blk):
+                pt = (float(m.group(1)), float(m.group(2)), float(m.group(3)))
+                if pt not in det_points:
+                    det_points.append(pt)
         charge_info.update(equationOfState=eos, activationModel=act, jwl=jwl_vals, detonationPoints=det_points)
         if eos and "jwl" in eos.lower():
             missing_jwl = [k for k, v in jwl_vals.items() if v is None]
@@ -279,6 +300,13 @@ def preflight_blast_case(case_path: str | Path) -> dict[str, Any]:
             for pos_key in ("rho0", "R1", "R2"):
                 if jwl_vals[pos_key] is not None and jwl_vals[pos_key] <= 0:
                     errors.append(f"JWL parameter {pos_key}={jwl_vals[pos_key]} must be positive.")
+            if jwl_vals["A"] is not None and 0 < jwl_vals["A"] < 1.0e9:
+                warnings.append(f"JWL parameter A={jwl_vals['A']} Pa (< 1e9 Pa); verify SI Pa vs kPa/GPa unit scaling.")
+        air_blk = _extract_braced_block(phase_txt, "air")
+        if air_blk:
+            mw_air = _extract_float(air_blk, "molWeight")
+            if mw_air is not None and (mw_air < 15.0 or mw_air > 45.0):
+                warnings.append(f"Air specie molWeight={mw_air} deviates strongly from standard air (~28.97); check sound speed scaling.")
 
     mesh_info = _mesh_bounds_and_dx(_read_clean(case / "system" / "blockMeshDict")) if (case / "system" / "blockMeshDict").is_file() else {}
     charge_geom: dict[str, Any] = {}

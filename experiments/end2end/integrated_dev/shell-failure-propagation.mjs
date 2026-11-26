@@ -1,10 +1,11 @@
 // Opt-in result policy. Never retry a command or infer failure from stderr text.
 export const name = 'shell-failure-propagation';
 export const inject = ['tools'];
+export const SHELL_TOOL_NAMES = Object.freeze(['bash', 'sh', 'pwsh']);
 
 export function failedForeground(exec, result) {
-  const value = result.value;
-  return exec.name === 'pwsh' && !result.isError && value?.kind === 'foreground' &&
+  const value = result?.value;
+  return SHELL_TOOL_NAMES.includes(exec?.name) && !result.isError && value?.kind === 'foreground' &&
     (value.timedOut === true || value.aborted === true || value.signal != null ||
       value.sandbox?.denied === true || value.sandbox?.runnerFailed === true ||
       (typeof value.exitCode === 'number' && value.exitCode !== 0));

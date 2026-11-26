@@ -437,3 +437,39 @@ def test_mcp_validation_rejects_out_of_range_arguments() -> None:
         with pytest.raises(ToolError, match="greater than or equal to 1"):
             await mcp_server.mcp.call_tool("complete_workflow", {"case_path": "case", "user_request": "fixture", "timeout_seconds": 0})
     asyncio.run(exercise())
+
+
+def test_target_state_mode_exposes_only_eight_atomic_tools(tmp_path: Path, monkeypatch) -> None:
+    ts_mcp = mcp_server.create_domain_mcp("target_state")
+    tools = {tool.name for tool in asyncio.run(ts_mcp.list_tools())}
+    assert tools == {
+        "initialize_case",
+        "edit_case_dictionaries",
+        "case_digest",
+        "execution_preflight",
+        "diagnostics",
+        "get_status",
+        "blast_preflight_check",
+        "pressure_probe_summary",
+    }
+    assert tools.isdisjoint({"complete_workflow", "write_evidence", "write_post_processing", "validate_artifacts"})
+
+    case_root = tmp_path / "workspace"
+    sim_state = tmp_path / "sim_state"
+    snap_case = sim_state / "sim-0123456789abcdef01234567" / "case"
+    probe_file = snap_case / "postProcessing" / "probes" / "0" / "p"
+    probe_file.parent.mkdir(parents=True)
+    probe_file.write_text("# Probe 0 (0.5 0 0)\n0.0 101325.0\n0.001 250000.0\n0.002 100000.0\n", encoding="utf-8")
+    case_root.mkdir(parents=True)
+    monkeypatch.setenv("PRINCIPIA_CASE_ROOT", str(case_root))
+    monkeypatch.setenv("SIMULATION_CLI_STATE", str(sim_state))
+
+    summary = mcp_server.pressure_probe_summary(str(snap_case), ambient_pa=101325.0)
+    assert summary["ok"] is True
+    assert len(summary["probes"]) == 1
+
+    with pytest.raises(ValueError, match="must stay within configured root"):
+        mcp_server.edit_case_dictionaries(
+            str(snap_case),
+            [{"path": "system/controlDict", "entry": "endTime", "value": "0.05"}],
+        )

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
-import { apply, inject, name, PRINCIPIA_POLICY } from '../lib/index.js'
+import { apply, inject, name, PRINCIPIA_POLICY, PRINCIPIA_TARGET_STATE_POLICY } from '../lib/index.js'
 
 test('registers one TEAM_POLICY section', () => {
   const sections = []
@@ -83,4 +83,23 @@ test('role allowlists preserve least-privilege boundaries', async () => {
   assert.doesNotMatch(postprocessor, /\n\s+- (?:write|edit|str_replace_editor)\s*$/m)
 
   assert.match(reviewer, /allow: \[read, glob, grep, skill\]/)
+})
+
+test('switches to target-state policy when PRINCIPIA_WORKFLOW_MODE=target_state', () => {
+  const sections = []
+  const prev = process.env.PRINCIPIA_WORKFLOW_MODE
+  process.env.PRINCIPIA_WORKFLOW_MODE = 'target_state'
+  try {
+    apply({
+      systemPrompt: {
+        getSectionOrder() { return 600 },
+        section(sec) { sections.push(sec); return () => undefined },
+      },
+    })
+  } finally {
+    if (prev === undefined) delete process.env.PRINCIPIA_WORKFLOW_MODE
+    else process.env.PRINCIPIA_WORKFLOW_MODE = prev
+  }
+  assert.equal(sections.length, 1)
+  assert.equal(sections[0].text, PRINCIPIA_TARGET_STATE_POLICY)
 })

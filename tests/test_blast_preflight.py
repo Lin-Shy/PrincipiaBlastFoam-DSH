@@ -168,3 +168,48 @@ def test_preflight_catches_non_integer_timestep_write_interval(tmp_path):
     res_fixed = preflight_blast_case(case)
     assert res_fixed["ok"] is True
     assert res_fixed["errors"] == []
+
+
+def test_detonating_initiation_points_and_E0(tmp_path: Path) -> None:
+    from principia_core.blast_preflight import preflight_blast_case
+
+    (tmp_path / "0").mkdir()
+    (tmp_path / "constant").mkdir()
+    (tmp_path / "system").mkdir()
+    (tmp_path / "0/p").write_text("internalField uniform 101325;\nboundaryField { walls { type zeroGradient; } }\n", encoding="utf-8")
+    (tmp_path / "system/controlDict").write_text(
+        "application blastFoam;\nstartTime 0;\nendTime 0.001;\ndeltaT 1e-7;\nadjustTimeStep yes;\nmaxCo 0.3;\n"
+        "functions { probes { type probes; writeControl timeStep; writeInterval 1; probeLocations ((0.2 0 0)); } }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "system/fvSchemes").write_text("fluxScheme Kurganov;\n", encoding="utf-8")
+    (tmp_path / "system/fvSolution").write_text("solvers {}\n", encoding="utf-8")
+    (tmp_path / "system/blockMeshDict").write_text(
+        "vertices ((0 0 0) (1 0 0) (1 1 0) (0 1 0) (0 0 1) (1 0 1) (1 1 1) (0 1 1));\n"
+        "blocks (hex (0 1 2 3 4 5 6 7) (20 20 20) simpleGrading (1 1 1));\n"
+        "boundary (walls { type wall; faces ((0 1 2 3)); });\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "system/setFieldsDict").write_text(
+        "regions (sphereToCell { centre (0.1 0.1 0.1); radius 0.05; fieldValues (volScalarFieldValue alpha.c4 1); });\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "constant/phaseProperties").write_text(
+        "phases (c4 air);\n"
+        "c4 { type detonating; reactants { equationOfState { rho0 1601; } } "
+        "products { thermoType { equationOfState JWL; } equationOfState { rho0 1601; A 609.77e9; B 12.95e9; R1 4.5; R2 1.4; omega 0.25; } } "
+        "activationModel linear; initiation { E0 9.0e9; points ((0.8 0.8 0.8)); vDet 8193; } }\n"
+        "air { specie { molWeight 28.97; } }\n",
+        encoding="utf-8",
+    )
+    res_bad = preflight_blast_case(tmp_path)
+    assert res_bad["ok"] is False
+    assert any("outside sphereToCell" in e for e in res_bad["errors"])
+
+    # Repair initiation.points inside sphereToCell
+    (tmp_path / "constant/phaseProperties").write_text(
+        (tmp_path / "constant/phaseProperties").read_text(encoding="utf-8").replace("(0.8 0.8 0.8)", "(0.1 0.1 0.1)"),
+        encoding="utf-8",
+    )
+    res_ok = preflight_blast_case(tmp_path)
+    assert res_ok["ok"] is True
