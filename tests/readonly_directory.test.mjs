@@ -17,9 +17,9 @@ test('uses routed filesystem listing and exposes no contents or mutation', async
     async resolve(path, opts) { calls.push(['resolve', path]); assert.equal(opts.signal, signal); assert.equal(opts.cwd, '/data/task/current'); return { displayPath: path } },
     async listDir(target, receivedSignal) { calls.push(['list', target.displayPath]); assert.equal(receivedSignal, signal); return Array.from({ length: 501 }, (_, i) => ({ name: `file${i}`, type: 'file', content: 'must not leak' })) },
   }
-  const result = await directoryTool(fs, '/data/task/current').execute({ path: '/data/OpenFOAM/blastfoam' }, { signal })
+  const result = await directoryTool(fs, '/data/task/current').execute({ path: '/opt/OpenFOAM/blastfoam' }, { signal })
   assert.equal(result.entries.length, 500)
   assert.equal(result.truncated, true)
   assert.equal(JSON.stringify(result).includes('must not leak'), false)
-  assert.deepEqual(calls, [['resolve', '/data/OpenFOAM/blastfoam'], ['list', '/data/OpenFOAM/blastfoam']])
+  assert.deepEqual(calls, [['resolve', '/opt/OpenFOAM/blastfoam'], ['list', '/opt/OpenFOAM/blastfoam']])
 })

@@ -1,9 +1,10 @@
+import os
 """One authorized HPC maintenance acceptance via MCP. Re-running uses the same request ID."""
 import asyncio,json,os,sys
 from pathlib import Path
 from mcp import ClientSession,StdioServerParameters
 from mcp.client.stdio import stdio_client
-ROOT=Path('/data/chapter3-agent-development/workspace/maintenance/simulation-cli-acceptance-20261123')
+ROOT=Path(os.environ.get('DSH_WORKSPACE','/home/agent/workspace'))/'maintenance/simulation-cli-acceptance-20261123'
 APP=ROOT.parents[1]/'graduation-projects/PrincipiaBlastFoam-DSH'
 async def call(s,name,**kwargs):
  r=await s.call_tool(name,kwargs);return r.structuredContent or json.loads(r.content[0].text)

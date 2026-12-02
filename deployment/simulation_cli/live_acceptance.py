@@ -1,9 +1,10 @@
+import os
 """No-model live MCP functional acceptance. Independent maintenance fixtures only."""
 import asyncio,json,os,time
 from pathlib import Path
 from mcp import ClientSession,StdioServerParameters
 from mcp.client.stdio import stdio_client
-ROOT=Path('/data/chapter3-agent-development/workspace/maintenance/simulation-cli-acceptance-20261123')
+ROOT=Path(os.environ.get('DSH_WORKSPACE','/home/agent/workspace'))/'maintenance/simulation-cli-acceptance-20261123'
 APP=ROOT.parents[1]/'graduation-projects/PrincipiaBlastFoam-DSH'
 ENV={**os.environ,'SIMULATION_CLI_STATE':str(ROOT/'tasks'),'PRINCIPIA_CASE_ROOT':str(ROOT/'cases'),
      'SIMULATION_CLI_HPC_CONFIG':str(ROOT/'hpc-config.json')}

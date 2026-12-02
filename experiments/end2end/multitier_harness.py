@@ -30,8 +30,8 @@ if str(HERE) not in sys.path:
 
 FORBIDDEN_LEAK_TOKENS = ("grading", "scorecard", "reference_table", "case_reviews", "approved")
 ARMS = ("general", "professional")
-DEFAULT_RUNTIME_IDENTITY = Path("/data/OpenFOAM/runtime-identity.json")
-DEFAULT_OPENFOAM_ENV = "/data/OpenFOAM/env.sh"
+DEFAULT_RUNTIME_IDENTITY = Path("/opt/OpenFOAM/runtime-identity.json")
+DEFAULT_OPENFOAM_ENV = "/opt/OpenFOAM/env.sh"
 
 
 class _YamlJS(str):
@@ -139,6 +139,7 @@ def build_arm_patch(
                     "SIMULATION_CLI_STATE": str(sim_state),
                     "SIMULATION_CLI_OPENFOAM_ENV": DEFAULT_OPENFOAM_ENV,
                     "SIMULATION_CLI_HPC_CONFIG": hpc_config_path,
+                    "SIMULATION_CLI_AUTO_WAIT_SECONDS": "45",
                 },
                 "toolCallTimeoutMs": 60000,
                 "failOnStartupError": True,

@@ -29,7 +29,7 @@ LOCAL_MAX_CPUS = 4
 LOCAL_MAX_MEMORY_MIB = 4096
 LOCAL_MAX_SECONDS = 180
 LOCAL_MEMORY_RESERVE_BYTES = 512 * 1024 * 1024
-DEFAULT_OPENFOAM_ENV = "/data/OpenFOAM/env.sh"
+DEFAULT_OPENFOAM_ENV = "/opt/OpenFOAM/env.sh"
 _OPENFOAM_DISCOVERY_CACHE: dict[tuple[str, int, int], dict] = {}
 
 def discover_local_openfoam(env_script: Path) -> dict:

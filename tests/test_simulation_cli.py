@@ -343,7 +343,7 @@ def test_missing_openfoam_env_returns_environment_missing(tmp_path, monkeypatch)
 def test_system_openfoam_env_exposes_blastfoam_and_preserves_guardrails(service):
     s, c = service
     caps = s.capabilities()["local"]
-    assert caps["env_script"] == "/data/OpenFOAM/env.sh"
+    assert caps["env_script"] == "/opt/OpenFOAM/env.sh"
     assert "Foundation OpenFOAM-9" in caps["software"]
     for cmd in ("blockMesh", "checkMesh", "setFields", "decomposePar", "reconstructPar", "foamDictionary", "postProcess", "blastFoam"):
         assert cmd in caps["available_commands"]

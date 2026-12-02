@@ -3,7 +3,7 @@ import asyncio,json,os,resource,hashlib,shutil
 from pathlib import Path
 from mcp import ClientSession,StdioServerParameters
 from mcp.client.stdio import stdio_client
-WS=Path('/data/chapter3-agent-development/workspace')
+WS=Path(os.environ.get('DSH_WORKSPACE','/home/agent/workspace'))
 APP=WS/'graduation-projects/PrincipiaBlastFoam-DSH'
 ROOT=WS/'maintenance/simulation-cli-defaults-20261124'
 async def call(s,name,**kwargs):

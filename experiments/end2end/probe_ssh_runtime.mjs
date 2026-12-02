@@ -18,7 +18,7 @@ try {
   await ctx.plugin(RemoteFs, { localWorkspace, remoteWorkspace }).await()
   const { directoryTool } = await import('./readonly_directory.mjs')
   const tool = directoryTool(ctx.fs, remoteWorkspace)
-  const listing = await tool.execute({ path: '/data/OpenFOAM/blastfoam' }, { signal: new AbortController().signal })
+  const listing = await tool.execute({ path: '/opt/OpenFOAM/blastfoam' }, { signal: new AbortController().signal })
   if (!listing.entries.some(entry => entry.name === 'tutorials')) throw new Error('Installed docs directory not visible')
   console.log(JSON.stringify({ readonlyDirectoryProbe: true, installedDocsDiscoverable: true }))
 } finally {

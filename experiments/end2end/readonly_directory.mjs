@@ -5,7 +5,7 @@ export const name = 'principia-readonly-directory'
 export const inject = ['tools', 'fs']
 
 export function directoryTool(fs, workspace) {
-  const roots = [workspace, '/data/OpenFOAM/blastfoam', '/data/OpenFOAM/OpenFOAM-9']
+  const roots = [workspace, '/opt/OpenFOAM/blastfoam', '/opt/OpenFOAM/OpenFOAM-9']
   return {
     name: 'principia_list_directory',
     description: 'Read-only directory listing for the active task workspace and installed OpenFOAM/blastFoam documentation/source. Use this to discover real paths before read; do not guess tutorial paths. Returns at most 500 names and types, no file content or shell execution.',

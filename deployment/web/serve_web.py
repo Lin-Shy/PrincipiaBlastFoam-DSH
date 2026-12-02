@@ -63,8 +63,8 @@ def main():
  'args':['-m','mcp_servers.simulation_cli.server'],'cwd':str(APP),
  'env':{'PYTHONUTF8':'1','PYTHONPATH':str(APP/'src')+':'+str(APP),
  'PRINCIPIA_CASE_ROOT':str(work/'cases'),'SIMULATION_CLI_STATE':str(ROOT/'simulation-cli/tasks'),
- 'SIMULATION_CLI_OPENFOAM_ENV':'/data/OpenFOAM/env.sh',
- 'SIMULATION_CLI_HPC_CONFIG':str(WS/'maintenance/simulation-cli-acceptance-20261123/hpc-config.json')},
+ 'SIMULATION_CLI_OPENFOAM_ENV':'/opt/OpenFOAM/env.sh',
+ 'SIMULATION_CLI_HPC_CONFIG':str(ROOT/'hpc-config.json')},
  'toolCallTimeoutMs':60000,'failOnStartupError':True}})
  (ROOT/'web.patch.yml').write_text(json.dumps(patch,indent=2))
  env={k:v for k,v in os.environ.items() if not any(s in k.upper() for s in ('API_KEY','TOKEN','SECRET','PASSWORD'))}

@@ -30,10 +30,10 @@ try {
   if (action === 'start') {
     const [name, scenario, timeout = '30', budget = '120'] = args
     if (![name, scenario].every(x => /^[a-z0-9_-]+$/.test(x))) throw new Error('Invalid probe name')
-    const command = ['/data/miniconda3/bin/python3', `${remoteWorkspace}/guarded_remote_job.py`, 'start',
+    const command = ['python3', `${remoteWorkspace}/guarded_remote_job.py`, 'start',
       '--job', `${remoteWorkspace}/jobs/${name}`, '--workspace', remoteWorkspace, '--cwd', remoteWorkspace,
       '--timeout-seconds', timeout, '--budget-seconds', budget, '--',
-      '/data/miniconda3/bin/python3', `${remoteWorkspace}/mock_process.py`, scenario].map(quote).join(' ')
+      'python3', `${remoteWorkspace}/mock_process.py`, scenario].map(quote).join(' ')
     const route = ctx.remoteSshManager.route(undefined, remoteWorkspace)
     const shell = await ctx.remoteSshManager.workspaceShell(route, 'bash')
     const result = await shell.run(shell.resolve({ command, workdir: remoteWorkspace, timeoutMs: 20000, signal }))

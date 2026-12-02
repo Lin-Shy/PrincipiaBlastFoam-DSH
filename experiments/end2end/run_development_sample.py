@@ -98,8 +98,8 @@ def prepare(run, cfg, host, remote, code):
             "servers": [{"id": "development", "sshTarget": host, "label": host, "remoteCodeCommand": code,
                          "sshArgs": ["-o", "BatchMode=yes"]}],
             "workspaces": [{"id": "development", "serverId": "development", "remotePath": remote, "aliasPath": str(alias)},
-                {"id": "installed-blastfoam", "serverId": "development", "remotePath": "/data/OpenFOAM/blastfoam", "aliasPath": str(run / "installation_alias/blastfoam")},
-                {"id": "installed-openfoam", "serverId": "development", "remotePath": "/data/OpenFOAM/OpenFOAM-9", "aliasPath": str(run / "installation_alias/openfoam")}]}},
+                {"id": "installed-blastfoam", "serverId": "development", "remotePath": "/opt/OpenFOAM/blastfoam", "aliasPath": str(run / "installation_alias/blastfoam")},
+                {"id": "installed-openfoam", "serverId": "development", "remotePath": "/opt/OpenFOAM/OpenFOAM-9", "aliasPath": str(run / "installation_alias/openfoam")}]}},
         {"id": "remote-ssh-web", "disabled": True},
         {"id": "remote-ssh-directory-browser", "disabled": True},
         {"id": "principia-retrieval-mcp", "disabled": True},
@@ -142,15 +142,15 @@ Use the supplied field list and configuration specifications to build the case. 
 Use principia_list_directory for read-only path discovery. For fixed task inputs, public files are sufficient evidence; tutorial selection and re-deriving the prescribed model are not required.
 Local Principia MCP is disabled because this task runs on Linux through SSH. Keep all work in this workspace.
 The operator-provided fixed model/numerical dictionaries may be copied. Construct the remaining case and source initialisation yourself.
-Use /data/miniconda3/bin/python3. For OpenFOAM shells first source /data/OpenFOAM/OpenFOAM-9/etc/bashrc and /data/OpenFOAM/blastfoam/etc/bashrc.
+Use python3. For OpenFOAM shells first source /opt/OpenFOAM/OpenFOAM-9/etc/bashrc and /opt/OpenFOAM/blastfoam/etc/bashrc.
 Run one end-to-end attempt, from meshing through blastFoam to postprocessing and deliverables in submission/.
 Single CPU, cumulative simulation process wall budget 5400s, 3GiB memory; preserve failed commands and raw logs.
 Before any solver process, apply one-CPU affinity, 3GiB memory cap, timeout, and check 2GiB minimum free space.
 Meshing and physical-field initialisation are simulation work too: use the same guard and workspace budget with distinct setup job names (setup_01, setup_02, etc.). Poll each job to completion before its dependent job. Do not give setup and production separate 5400s allowances.
 For production execution use the supplied application guard, not a foreground solver pipeline or a self-written runner.
 After sourcing both bashrc files, run this SHORT launch command, then poll its status using separate short tool calls:
-/data/miniconda3/bin/python3 operator_tools/guarded_remote_job.py start --workspace {remote} --cwd {remote}/submission/case --job {remote}/execution_jobs/production_01 --timeout-seconds 5400 --budget-seconds 5400 -- blastFoam -case {remote}/submission/case
-Poll /data/miniconda3/bin/python3 operator_tools/guarded_remote_job.py status --job {remote}/execution_jobs/production_01.
+python3 operator_tools/guarded_remote_job.py start --workspace {remote} --cwd {remote}/submission/case --job {remote}/execution_jobs/production_01 --timeout-seconds 5400 --budget-seconds 5400 -- blastFoam -case {remote}/submission/case
+Poll python3 operator_tools/guarded_remote_job.py status --job {remote}/execution_jobs/production_01.
 The guard enforces one CPU and inherited per-process 3GiB address-space limits, and monitors cumulative wall time, storage/free-space and raw solver logs. This is a serial solver process bound, not an aggregate cgroup RSS claim.
 The guard's process.log and status.json are original execution evidence; preserve them in the delivery along with scripts. A status of process_completed is only process evidence, not full task acceptance.
 On model_anomaly_stop stop the workflow, deliver an honest failure report and evidence manifest, and do not restart. Postprocessing may be marked unavailable; never fabricate a complete pressure window.
@@ -264,12 +264,12 @@ queries=QUERIES
 case=CASE
 output={}
 for q in queries:
- command='. /data/OpenFOAM/OpenFOAM-9/etc/bashrc >/dev/null 2>&1; . /data/OpenFOAM/blastfoam/etc/bashrc >/dev/null 2>&1; foamDictionary -noFunctionObjects -entry '+shlex.quote(q['entry'])+' -value '+shlex.quote(case+'/'+q['file'])
+ command='. /opt/OpenFOAM/OpenFOAM-9/etc/bashrc >/dev/null 2>&1; . /opt/OpenFOAM/blastfoam/etc/bashrc >/dev/null 2>&1; foamDictionary -noFunctionObjects -entry '+shlex.quote(q['entry'])+' -value '+shlex.quote(case+'/'+q['file'])
  p=subprocess.run(['bash','-lc',command],stdout=subprocess.PIPE,stderr=subprocess.PIPE,universal_newlines=True)
  output[q['file']+':'+q['entry']]={'exit_code':p.returncode,'stdout':p.stdout,'stderr':p.stderr}
 print(json.dumps(output))
 """.replace("QUERIES", repr(queries)).replace("CASE", repr(remote + "/submission/case"))
-        p = remote_command(args.host, "/data/miniconda3/bin/python3 -c " + shlex.quote(script), timeout=180)
+        p = remote_command(args.host, "python3 -c " + shlex.quote(script), timeout=180)
         if p.returncode == 0:
             write(run / "operator_dictionary_entries.json", json.loads(p.stdout))
         write(run / "collection.json", {"sha256": hashlib.sha256((run / "remote-result.tar.gz").read_bytes()).hexdigest(), "extracted": True, "remote_retained": True})

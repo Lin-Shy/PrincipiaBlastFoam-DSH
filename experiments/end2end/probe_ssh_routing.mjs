@@ -27,7 +27,7 @@ try {
   await ctx.plugin(Manager, config).await()
   await ctx.plugin(Router).await()
   const signal = new AbortController().signal
-  const root = await ctx.fs.resolve('/data/OpenFOAM/blastfoam', { signal })
+  const root = await ctx.fs.resolve('/opt/OpenFOAM/blastfoam', { signal })
   const entries = await ctx.fs.listDir(root, signal)
   const readme = entries.find(e => e.name === 'README.md')
   if (!readme || !(await ctx.fs.readText(readme.target, signal)).length) throw new Error('Installed README not readable')
