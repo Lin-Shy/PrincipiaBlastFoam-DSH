@@ -1,16 +1,16 @@
 from __future__ import annotations
 
-import sys
-import os
 import json
+import os
+import sys
 import time
 import uuid
-from contextlib import redirect_stdout, contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from typing import Annotated, Any, Dict, Literal
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field, BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from principia_core.openfoam import OpenFOAMDomainService
 
@@ -44,7 +44,7 @@ ATOMIC_TARGET_STATE_TOOLS = (
 
 def _workflow_mode(explicit: str | None = None) -> str:
     mode = (explicit if explicit is not None else os.getenv("PRINCIPIA_WORKFLOW_MODE", "legacy")).strip().lower()
-    if mode not in {"legacy", "target_state"}:
+    if mode not in {"legacy", "target_state", "target_state_v2"}:
         raise ValueError(f"Unsupported PRINCIPIA_WORKFLOW_MODE: {mode}")
     return mode
 
@@ -172,6 +172,7 @@ def edit_case_dictionaries(
 ) -> str:
     """Apply explicit path/entry/value edits and parse all touched dictionaries before writing."""
     from principia_core.dictionary_edits import apply_dictionary_edits
+
     case = _validated_case_path(case_path)
     with _tool_observation("edit_case_dictionaries"):
         result = apply_dictionary_edits(case, [edit.model_dump() for edit in edits], dry_run=dry_run)
@@ -252,7 +253,7 @@ def get_status() -> Dict[str, Any]:
         "workflow_mode": _workflow_mode(),
         "execution_service": "simulation_cli",
         "command_execution": False,
-        "knowledge_qa_loaded": False,
+        "knowledge_qa_loaded": os.getenv("PRINCIPIA_ENABLE_CH2_KG", "0") == "1",
     }
 
 
@@ -278,13 +279,118 @@ def pressure_probe_summary(
         return extract_pressure_summary(validated_case, ambient_pa=ambient_pa, probe_dir=probe_dir)
 
 
+# ---- v2 Coupled Graph Synthesis, Micro-Smoke Probe, Physics Envelope, FSM Delivery, & Ch2 KG Tools ----
+
+
+def synthesize_coupled_case(
+    case_path: PathText = "case",
+    conditions_path: PathText = "conditions.json",
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Synthesize a coupled OpenFOAM-9/blastFoam dictionary set from public conditions.json via cross-dictionary constraint propagation."""
+    from principia_core.coupled_synthesis import synthesize_coupled_case as _synth
+
+    root = _configured_root("PRINCIPIA_CASE_ROOT", PROJECT_ROOT / "outputs")
+    validated_case = _validated_case_path(case_path)
+    cond_fp = _validated_path(conditions_path, root=root, label="conditions_path")
+    with redirect_stdout(sys.stderr), _tool_observation("synthesize_coupled_case"):
+        return _synth(validated_case, conditions_path=cond_fp, dry_run=dry_run)
+
+
+def diagnose_case_faults(
+    case_path: PathText = "case",
+    conditions_path: PathText = "conditions.json",
+) -> Dict[str, Any]:
+    """Scan case dictionaries from first principles and map anomalies to the 14 standard fault categories and `<file>:<dot.key>` paths."""
+    from principia_core.coupled_synthesis import diagnose_case_faults as _diag
+
+    root = _configured_root("PRINCIPIA_CASE_ROOT", PROJECT_ROOT / "outputs")
+    validated_case = _validated_readonly_case_path(case_path)
+    cond_fp = _validated_path(conditions_path, root=root, label="conditions_path")
+    s0_bak = root / ".s0_public_case_backup"
+    with redirect_stdout(sys.stderr), _tool_observation("diagnose_case_faults"):
+        return _diag(validated_case, s0_case_path=s0_bak if s0_bak.is_dir() else None, conditions_path=cond_fp)
+
+
+def micro_smoke_probe(
+    case_path: PathText = "case",
+    steps: Annotated[int, Field(ge=1, le=5)] = 2,
+    timeout_seconds: Annotated[int, Field(ge=5, le=45)] = 25,
+) -> Dict[str, Any]:
+    """Run an isolated ephemeral 2-step local smoke test (`blockMesh` + `checkMesh` + `setFields` + 2-step `blastFoam`) without mutating case files."""
+    from principia_core.smoke_and_prior import run_micro_smoke_probe
+
+    validated_case = _validated_readonly_case_path(case_path)
+    with redirect_stdout(sys.stderr), _tool_observation("micro_smoke_probe"):
+        return run_micro_smoke_probe(validated_case, steps=steps, timeout_seconds=timeout_seconds)
+
+
+def physics_envelope_prior(
+    case_path: PathText = "case",
+    ambient_pa: float = 101325.0,
+) -> Dict[str, Any]:
+    """Evaluate Rankine-Hugoniot acoustic/shock bounds and Kingery-Bulmash scaled-distance ($Z=R/W^{1/3}$) overpressure envelopes."""
+    from principia_core.smoke_and_prior import evaluate_physics_envelope_prior
+
+    validated_case = _validated_readonly_case_path(case_path)
+    with redirect_stdout(sys.stderr), _tool_observation("physics_envelope_prior"):
+        return evaluate_physics_envelope_prior(validated_case, ambient_pa=ambient_pa)
+
+
+def stage_clean_delivery(
+    case_path: PathText = "case",
+    fault_categories: list[str] | None = None,
+    fault_keys: list[str] | None = None,
+    remediation: str = "",
+    readme_notes: str = "",
+) -> Dict[str, Any]:
+    """Stage dual-track clean input dictionaries, standalone postprocess.py, summary.json, and README.md, then run clean-room replay."""
+    from principia_core.fsm_controller import stage_clean_delivery as _stage
+
+    root = _configured_root("PRINCIPIA_CASE_ROOT", PROJECT_ROOT / "outputs")
+    validated_case = _validated_readonly_case_path(case_path)
+    sim_state = os.getenv("SIMULATION_CLI_STATE", "").strip() or None
+    with redirect_stdout(sys.stderr), _tool_observation("stage_clean_delivery"):
+        return _stage(
+            workspace_dir=root,
+            case_source_path=validated_case,
+            fault_categories=fault_categories,
+            fault_keys=fault_keys,
+            remediation=remediation,
+            readme_notes=readme_notes,
+            sim_state_dir=sim_state,
+        )
+
+
+def verify_delivery_clean_room() -> Dict[str, Any]:
+    """Verify `delivery/` completeness, locked S0 preservation, dual-track input provenance, and clean-room `postprocess.py` replay."""
+    from principia_core.fsm_controller import verify_delivery_clean_room as _verify
+
+    root = _configured_root("PRINCIPIA_CASE_ROOT", PROJECT_ROOT / "outputs")
+    sim_state = os.getenv("SIMULATION_CLI_STATE", "").strip() or None
+    with redirect_stdout(sys.stderr), _tool_observation("verify_delivery_clean_room"):
+        return _verify(workspace_dir=root, sim_state_dir=sim_state)
+
+
+def query_blastfoam_knowledge_graph(
+    query: RequestText,
+    solver_filter: str = "",
+    top_k: Annotated[int, Field(ge=1, le=6)] = 4,
+) -> Dict[str, Any]:
+    """Query the public BlastFoam User Guide & upstream tutorial Source-Aware Knowledge Graph (opt-in ablation tool)."""
+    from principia_core.ch2_public_kg import query_public_blastfoam_kg
+
+    with redirect_stdout(sys.stderr), _tool_observation("query_blastfoam_knowledge_graph"):
+        return query_public_blastfoam_kg(query=query, solver_filter=solver_filter, top_k=top_k)
+
+
 def create_domain_mcp(workflow_mode: str | None = None) -> FastMCP:
     mode = _workflow_mode(workflow_mode)
     instance = FastMCP(
         "principia-domain",
         instructions=(
-            "Deterministic OpenFOAM case configuration and evidence tools for "
-            "PrincipiaBlastFoam. Simulation command execution is provided separately by simulation_cli."
+            "Deterministic OpenFOAM case synthesis, preflight/smoke verification, and clean-room delivery tools "
+            "for PrincipiaBlastFoam. Simulation command execution is provided separately by simulation_cli."
         ),
     )
     atomic_fns = [
@@ -308,6 +414,15 @@ def create_domain_mcp(workflow_mode: str | None = None) -> FastMCP:
     if mode == "legacy":
         for fn in legacy_only_fns:
             instance.tool()(fn)
+    elif mode == "target_state_v2":
+        if os.getenv("PRINCIPIA_V2_COUPLED_SMOKE", "1") != "0":
+            for fn in (synthesize_coupled_case, diagnose_case_faults, micro_smoke_probe, physics_envelope_prior):
+                instance.tool()(fn)
+        if os.getenv("PRINCIPIA_V2_FSM_DELIVERY", "1") != "0":
+            for fn in (stage_clean_delivery, verify_delivery_clean_room):
+                instance.tool()(fn)
+        if os.getenv("PRINCIPIA_ENABLE_CH2_KG", "0") == "1":
+            instance.tool()(query_blastfoam_knowledge_graph)
 
     untraced = instance.call_tool
 

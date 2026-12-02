@@ -75,6 +75,7 @@ def _summarize_series(times: list[float], pressures: list[float], ambient_pa: fl
             "t_min": None,
             "t_max": None,
             "p_max_pa": None,
+            "zero_crossed": False,
             "p_over_max_pa": None,
             "t_peak_s": None,
             "t_arrival_s": None,
@@ -95,10 +96,12 @@ def _summarize_series(times: list[float], pressures: list[float], ambient_pa: fl
     arr_idx = next((i for i, dp in enumerate(over) if dp >= arrival_thresh), None)
     t_arrival = times[arr_idx] if arr_idx is not None else None
 
+    zero_crossed = False
     end_pos_time = times[-1]
     if arr_idx is not None and peak_idx >= arr_idx:
         for i in range(max(arr_idx + 1, peak_idx + 1), len(over)):
             if over[i] <= 0.0:
+                zero_crossed = True
                 prev_dp, curr_dp = over[i - 1], over[i]
                 denom = prev_dp - curr_dp
                 frac = prev_dp / denom if abs(denom) > 1e-18 else 0.0
@@ -147,6 +150,7 @@ def _summarize_series(times: list[float], pressures: list[float], ambient_pa: fl
         "t_arrival_s": t_arrival,
         "positive_duration_s": pos_duration,
         "i_pos_pa_s": i_pos,
+        "zero_crossed": zero_crossed,
         "p_under_min_pa": p_under_min,
         "secondary_peaks": secondary,
     }

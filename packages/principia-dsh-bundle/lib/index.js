@@ -21,11 +21,23 @@ export const PRINCIPIA_TARGET_STATE_POLICY = `PrincipiaBlastFoam target-state ex
 - Execute mesh generation, field initialization, bounded local runs, decomposition, and HPC parallel blastFoam runs via simulation_cli execute/status/logs/cancel. Never modify locked physical parameters (charge mass, standoff, probe locations, or endTime) to fake completion.
 - Verify solver completion via logs (End marker, zero FOAM FATAL errors, finite values) and extract probe overpressure peaks, arrival times, and positive-phase impulses deterministically with pressure_probe_summary using the task's ambient_pa.
 - Maintain strict input vs native provenance separation: delivery/case/ must preserve the exact executed input dictionaries (never overwrite inputs with node-rewritten fields), and delivery/postprocess.py must deterministically reproduce delivery/summary.json from native probe outputs in a clean directory. Deliver only the files requested by TASK.md without generating unrequested multi-report files.`;
+export const PRINCIPIA_TARGET_STATE_V2_POLICY = `PrincipiaBlastFoam v2 5-Stage Coupled Execution Policy:
+- Stage 1 (Align and Synthesize/Diagnose): Read TASK.md, DELIVERY_SCHEMA.json, and conditions.json first.
+  * For end_to_end tasks (empty case/): call synthesize_coupled_case (when available) to propagate geometry, boundary patches, EOS/JWL, setFields, schemes, and probe constraints across all dictionaries, then refine any case-specific boundary details.
+  * For diagnose_repair tasks: call diagnose_case_faults BEFORE editing case/ so you record the exact canonical fault_categories (from DELIVERY_SCHEMA.json) and relative_dict_path:dot.key fault_keys, then apply minimal surgical repairs without touching must_preserve_public_files.
+  * For modify_extract tasks: preserve must_preserve_public_files untouched; if execution_route is local_archive_readout, skip mesh/solver execution and go directly to Stage 4/5.
+- Stage 2 (Zero/Micro-Cost Pre-Solve Verification): Run blast_preflight_check, physics_envelope_prior, and micro_smoke_probe (when available) to catch mesh concavity, patch mismatches, JWL unit errors, or Courant blow-up BEFORE full solver execution.
+- Stage 3 (Resource-Aware Solver Execution): Execute blockMesh -> checkMesh -> setFields -> decomposePar (if HPC MPI) -> blastFoam via simulation_cli (when mounted) or follow runtime/CLUSTER_GUIDE.md. Local blastFoam via simulation_cli requires short_test=true in resources and timeout_seconds=180. Always chain each next command onto the previous task result_path.
+- Stage 4 and 5 (Deterministic Extract, Stage and Clean-Room Exit): As soon as solver execution completes (or immediately for local_archive_readout), call stage_clean_delivery (passing the pre-repair fault_categories and fault_keys if diagnose_repair) and verify_delivery_clean_room. Once verify_delivery_clean_room returns ok=true, STOP immediately and output your concise final summary without running extra shell checks.`;
 /** Register stable, model-visible workflow and artifact requirements. */
 export function apply(ctx) {
     const proc = globalThis.process;
     const mode = proc?.env?.PRINCIPIA_WORKFLOW_MODE?.trim().toLowerCase();
-    const policyText = mode === 'target_state' ? PRINCIPIA_TARGET_STATE_POLICY : PRINCIPIA_POLICY;
+    const policyText = mode === 'target_state_v2'
+        ? PRINCIPIA_TARGET_STATE_V2_POLICY
+        : mode === 'target_state'
+            ? PRINCIPIA_TARGET_STATE_POLICY
+            : PRINCIPIA_POLICY;
     ctx.systemPrompt.section({
         name: 'principia-blastfoam:workflow-policy',
         order: ctx.systemPrompt.getSectionOrder('TEAM_POLICY'),
