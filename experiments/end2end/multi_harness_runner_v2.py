@@ -1023,15 +1023,6 @@ def run_single_task_variant(
     if (host_ledger_dir / "ledger.json").is_file():
         shutil.copy2(host_ledger_dir / "ledger.json", arm_dir / "model/ledger.json")
 
-    sealed_out.mkdir(parents=True, exist_ok=True)
-    deliv_root = ws_dir / "delivery"
-    with zipfile.ZipFile(sealed_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        if deliv_root.is_dir():
-            for fp in sorted(deliv_root.rglob("*")):
-                if fp.is_file() and not fp.is_symlink():
-                    rel = "delivery/" + fp.relative_to(deliv_root).as_posix()
-                    zf.writestr(rel, fp.read_bytes())
-
     receipt = assemble_v2_operator_receipt(
         arm_dir=arm_dir,
         task_id=task_id,
@@ -1042,6 +1033,18 @@ def run_single_task_variant(
         local_auditor=local_auditor,
         hpc_bridge=hpc_bridge,
     )
+    if receipt["model_budget"]["settled_requests"] == 0:
+        raise RuntimeError(f"Upstream API settled 0 requests for {task_id}_{variant_name} (check provider balance/connectivity)")
+
+    sealed_out.mkdir(parents=True, exist_ok=True)
+    deliv_root = ws_dir / "delivery"
+    with zipfile.ZipFile(sealed_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if deliv_root.is_dir():
+            for fp in sorted(deliv_root.rglob("*")):
+                if fp.is_file() and not fp.is_symlink():
+                    rel = "delivery/" + fp.relative_to(deliv_root).as_posix()
+                    zf.writestr(rel, fp.read_bytes())
+
     receipt_json.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     row = {
