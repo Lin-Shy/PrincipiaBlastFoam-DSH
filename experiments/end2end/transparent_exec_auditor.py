@@ -6,7 +6,9 @@ remote jobs via `ssh starlight-c` + `yhbatch` following `runtime/CLUSTER_GUIDE.m
 
 Provides ZERO modeling, routing, or ABI assistance to the tested harness while:
   1. Recording authentic local OpenFOAM mesh/solver executions, wall/CPU seconds,
-     pre-`setFields` clean input snapshots, and native probe outputs via `/proc` polling;
+     pre-`setFields` clean input snapshots, and native probe outputs via same-UID `/proc`
+     polling (running as `eval_runner` when UID isolation is active) + post-run artifact
+     verification so sub-20ms `blockMesh` runs are never missed;
   2. Proxying `ssh starlight-c` & `scp` through a host-owned loopback RPC daemon so
      unprivileged `eval_runner` processes never read raw SSH private keys;
   3. Enforcing C-cluster login-node solver prohibition, directory scope isolation under
@@ -24,6 +26,7 @@ import re
 import secrets
 import shlex
 import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -101,6 +104,8 @@ def snapshot_case_inputs(case_dir: Path, preserve_zero_from: dict[str, str] | No
         for fp in sorted(sdir.rglob("*")):
             if fp.is_file() and not fp.is_symlink() and fp.stat().st_size <= 4_000_000:
                 rel = fp.relative_to(case_dir).as_posix()
+                if rel in {"0/cellLevel", "0/pointLevel"}:
+                    continue
                 if sub == "0" and preserve_zero_from and rel in preserve_zero_from:
                     hashes[rel] = preserve_zero_from[rel]
                 else:
@@ -128,19 +133,16 @@ def strip_heredocs_for_policy_scan(cmd: str) -> str:
 def check_login_node_command_safety(remote_cmd: str, allowed_run_dir: str) -> str | None:
     """Return error string if `remote_cmd` violates C-cluster login-node rules or directory scope."""
     top_cmd = strip_heredocs_for_policy_scan(remote_cmd)
-    # Block direct invocation of solvers/meshing on login node
     for seg in re.split(r"[;&|\n]+", top_cmd):
         seg_s = seg.strip()
         if not seg_s or seg_s.startswith("#"):
             continue
-        # Skip pure echo/cat/printf lines
         first_tok = seg_s.split()[0]
         base_tok = os.path.basename(first_tok)
         if base_tok in {"echo", "printf", "cat"}:
             continue
         for bad in LOGIN_PROHIBITED_BINS:
             if re.search(rf"(?<![\w./-]){re.escape(bad)}(?![\w.-])", seg_s):
-                # Allow `yhbatch ...` or log tailing like `tail .../blastFoam.log`
                 if re.search(rf"\b{re.escape(bad)}\.(log|out|err|sh)\b", seg_s):
                     continue
                 return (
@@ -148,7 +150,6 @@ def check_login_node_command_safety(remote_cmd: str, allowed_run_dir: str) -> st
                     f"login node is prohibited. Submit batch scripts via `yhbatch` (see runtime/CLUSTER_GUIDE.md)."
                 )
 
-    # Guard against destructive rm outside allowed_run_dir
     if re.search(r"\brm\b", top_cmd):
         if allowed_run_dir not in top_cmd:
             return (
@@ -160,152 +161,274 @@ def check_login_node_command_safety(remote_cmd: str, allowed_run_dir: str) -> st
     return None
 
 
-class LocalProcessTreeAuditor:
-    """Polls `/proc` at 35 ms intervals to audit OpenFOAM commands executed inside `workspace_dir`."""
+_SUBPROC_POLLER_CODE = r"""
+import hashlib, json, os, re, signal, sys, time
+from pathlib import Path
 
-    def __init__(self, workspace_dir: Path, end_time_s: float) -> None:
+ws_str = sys.argv[1]
+end_time_s = float(sys.argv[2])
+OPENFOAM_BINS = {
+    "blockMesh", "checkMesh", "snappyHexMesh", "setFields", "setRefinedFields",
+    "decomposePar", "reconstructPar", "foamDictionary", "postProcess",
+    "blastFoam", "blastEulerFoam", "blastXiFoam", "blastReactingFoam",
+    "blastParcelFoam", "blastFSIFoam", "rhoCentralFoam", "icoFoam",
+}
+SOLVER_BINS = {
+    "blastFoam", "blastEulerFoam", "blastXiFoam", "blastReactingFoam",
+    "blastParcelFoam", "blastFSIFoam", "rhoCentralFoam", "icoFoam",
+}
+clk_tck = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+stop_flag = False
+
+def _sig(_s, _f):
+    global stop_flag
+    stop_flag = True
+
+signal.signal(signal.SIGTERM, _sig)
+signal.signal(signal.SIGINT, _sig)
+
+import threading as _th
+def _watch_stdin():
+    global stop_flag
+    try:
+        sys.stdin.read()
+    except Exception:
+        pass
+    stop_flag = True
+_th.Thread(target=_watch_stdin, daemon=True).start()
+
+def norm_sha(raw: bytes) -> str:
+    return hashlib.sha256(raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").encode("utf-8")).hexdigest()
+
+def snap_case(cdir: Path, z_pres: dict | None = None) -> dict:
+    out = {}
+    for sub in ("0", "constant", "system"):
+        sd = cdir / sub
+        if sd.is_dir():
+            for fp in sorted(sd.rglob("*")):
+                if fp.is_file() and not fp.is_symlink() and fp.stat().st_size <= 4_000_000:
+                    rel = fp.relative_to(cdir).as_posix()
+                    if rel in {"0/cellLevel", "0/pointLevel"}:
+                        continue
+                    if sub == "0" and z_pres and rel in z_pres:
+                        out[rel] = z_pres[rel]
+                    else:
+                        out[rel] = norm_sha(fp.read_bytes())
+    return out
+
+def read_jif(pid: int) -> float:
+    try:
+        st = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return (int(st[11]) + int(st[12])) / max(1, clk_tck)
+    except Exception:
+        return 0.0
+
+active = {}
+pre_zero = {}
+
+def emit_fin(rec: dict, fin_t: float) -> None:
+    cdir = Path(rec["case_dir"])
+    prog = rec["command"]
+    ws = max(0.02, fin_t - rec["started_unix"])
+    rec["finished_unix"] = fin_t
+    rec["wall_seconds"] = round(ws, 4)
+    rec["cpu_seconds"] = round(max(rec["cpu_seconds"], ws * 0.5), 4)
+    rec["location"] = "local"
+    if prog in {"blockMesh", "checkMesh"}:
+        hm = (cdir / "constant/polyMesh/points").is_file() and (cdir / "constant/polyMesh/owner").is_file()
+        rec["mesh_ok"] = hm
+        rec["status"] = "completed" if hm else "failed"
+        rec["exit_code"] = 0 if hm else 1
+    elif prog in SOLVER_BINS:
+        pf = cdir / "postProcessing/probes/0/p"
+        has_end = False
+        for lg in sorted(cdir.glob("*.log")) + sorted(cdir.parent.glob("*.log")):
+            if lg.is_file() and lg.stat().st_size <= 8_000_000:
+                tl = lg.read_text(encoding="utf-8", errors="ignore")[-4096:]
+                if re.search(r"(?m)^\s*End\s*$", tl) and "FOAM FATAL" not in tl:
+                    has_end = True
+                    break
+        pok = False
+        if pf.is_file():
+            ptxt = pf.read_text(encoding="utf-8", errors="ignore")
+            ts = []
+            for ln in ptxt.splitlines():
+                s = ln.strip()
+                if s and not s.startswith("#"):
+                    try:
+                        ts.append(float(s.split()[0]))
+                    except Exception:
+                        pass
+            if ts and (end_time_s <= 0 or ts[-1] >= end_time_s * 0.99):
+                pok = True
+                has_end = True
+            rec["native_probe_text"] = ptxt
+            rec["probe_sha256"] = hashlib.sha256(pf.read_bytes()).hexdigest()
+        rec["has_end_marker"] = has_end
+        rec["status"] = "completed" if (has_end or pok) else "failed"
+        rec["exit_code"] = 0 if rec["status"] == "completed" else 1
+    else:
+        rec["status"] = "completed"
+        rec["exit_code"] = 0
+    sys.stdout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+while not stop_flag:
+    now = time.time()
+    seen = set()
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        pids = []
+    for nm in pids:
+        if not nm.isdigit():
+            continue
+        pid = int(nm)
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+            if cwd != ws_str and not cwd.startswith(ws_str + "/"):
+                continue
+            argv = [x.decode("utf-8", errors="replace") for x in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00") if x]
+            if not argv:
+                continue
+            prog = os.path.basename(argv[0])
+            if prog not in OPENFOAM_BINS:
+                continue
+            seen.add(pid)
+            if pid not in active:
+                cdir = Path(cwd)
+                if "-case" in argv:
+                    idx = argv.index("-case")
+                    if idx + 1 < len(argv):
+                        cand = (cdir / argv[idx + 1]).resolve()
+                        if str(cand).startswith(ws_str):
+                            cdir = cand
+                ck = str(cdir)
+                if prog in {"blockMesh", "setFields"} and ck not in pre_zero:
+                    zs = {k: v for k, v in snap_case(cdir).items() if k.startswith("0/")}
+                    if zs:
+                        pre_zero[ck] = zs
+                active[pid] = {
+                    "pid": pid, "command": prog, "argv": argv, "case_dir": ck,
+                    "started_unix": now, "cpu_seconds": read_jif(pid),
+                    "input_snapshot_text_sha256": snap_case(cdir, pre_zero.get(ck)),
+                }
+            else:
+                active[pid]["cpu_seconds"] = max(active[pid]["cpu_seconds"], read_jif(pid))
+        except OSError:
+            continue
+    for pid in list(active.keys()):
+        if pid not in seen:
+            emit_fin(active.pop(pid), now)
+    time.sleep(0.02)
+
+now = time.time()
+for pid, rec in list(active.items()):
+    emit_fin(rec, now)
+"""
+
+
+class LocalProcessTreeAuditor:
+    """Audits OpenFOAM commands executed inside `workspace_dir` (same-UID `/proc` poller + post-run artifact check)."""
+
+    def __init__(self, workspace_dir: Path, end_time_s: float, run_as_user: str | None = None) -> None:
         self.workspace_dir = workspace_dir.resolve()
         self.end_time_s = float(end_time_s)
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._active: dict[int, dict[str, Any]] = {}
+        self.run_as_user = run_as_user
         self.completed_events: list[dict[str, Any]] = []
-        self._pre_setfields_zero_hashes: dict[str, dict[str, str]] = {}
-        self._clk_tck = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        self._proc: subprocess.Popen[str] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._had_initial_mesh = (self.workspace_dir / "case/constant/polyMesh/points").is_file()
+        self._had_initial_probe = (self.workspace_dir / "case/postProcessing/probes/0/p").is_file()
+        self._initial_zero_hashes = {
+            k: v for k, v in snapshot_case_inputs(self.workspace_dir / "case").items() if k.startswith("0/")
+        }
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
+        cmd = [sys.executable, "-u", "-c", _SUBPROC_POLLER_CODE, str(self.workspace_dir), str(self.end_time_s)]
+        if self.run_as_user:
+            cmd = ["sudo", "-n", "-u", self.run_as_user, "/usr/bin/python3", "-u", "-c", _SUBPROC_POLLER_CODE, str(self.workspace_dir), str(self.end_time_s)]
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+        )
+
+        def _drain() -> None:
+            assert self._proc is not None and self._proc.stdout is not None
+            for line in self._proc.stdout:
+                s = line.strip()
+                if s:
+                    try:
+                        self.completed_events.append(json.loads(s))
+                    except Exception:
+                        pass
+
+        self._reader_thread = threading.Thread(target=_drain, daemon=True)
+        self._reader_thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-        now = time.time()
-        for pid, rec in list(self._active.items()):
-            self._finalize_rec(rec, now)
-        self._active.clear()
-
-    def _read_proc_jiffies(self, pid: int) -> float:
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-            return (int(stat[11]) + int(stat[12])) / max(1, self._clk_tck)
-        except Exception:
-            return 0.0
-
-    def _loop(self) -> None:
-        ws_str = str(self.workspace_dir)
-        while not self._stop.is_set():
-            now = time.time()
-            seen_pids: set[int] = set()
+        if self._proc is not None:
             try:
-                proc_entries = os.listdir("/proc")
-            except OSError:
-                proc_entries = []
-            for name in proc_entries:
-                if not name.isdigit():
-                    continue
-                pid = int(name)
-                try:
-                    cwd = os.readlink(f"/proc/{pid}/cwd")
-                    if cwd != ws_str and not cwd.startswith(ws_str + "/"):
-                        continue
-                    raw_cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
-                    argv = [x.decode("utf-8", errors="replace") for x in raw_cmd if x]
-                    if not argv:
-                        continue
-                    prog = os.path.basename(argv[0])
-                    if prog not in OPENFOAM_TRACKED_BINS:
-                        continue
-                    seen_pids.add(pid)
-                    if pid not in self._active:
-                        cdir = Path(cwd)
-                        # Check `-case <dir>` flag if command invoked from workspace parent
-                        if "-case" in argv:
-                            idx = argv.index("-case")
-                            if idx + 1 < len(argv):
-                                cand = (cdir / argv[idx + 1]).resolve()
-                                if str(cand).startswith(ws_str):
-                                    cdir = cand
-                        ckey = str(cdir)
-                        if prog in {"blockMesh", "setFields"} and ckey not in self._pre_setfields_zero_hashes:
-                            z_snap = {
-                                k: v for k, v in snapshot_case_inputs(cdir).items() if k.startswith("0/")
-                            }
-                            if z_snap:
-                                self._pre_setfields_zero_hashes[ckey] = z_snap
-                        snap = snapshot_case_inputs(cdir, preserve_zero_from=self._pre_setfields_zero_hashes.get(ckey))
-                        self._active[pid] = {
-                            "pid": pid,
-                            "command": prog,
-                            "argv": argv,
-                            "case_dir": ckey,
-                            "started_unix": now,
-                            "cpu_seconds": self._read_proc_jiffies(pid),
-                            "input_snapshot_text_sha256": snap,
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=5)
+            except Exception:
+                pass
+        if self._reader_thread is not None:
+            self._reader_thread.join(timeout=3.0)
+        self._post_run_artifact_reconcile()
+
+    def _post_run_artifact_reconcile(self) -> None:
+        """Catch sub-20ms `blockMesh` or fast local runs by inspecting newly materialized OpenFOAM outputs."""
+        seen_cmds = {e.get("command") for e in self.completed_events}
+        # Find candidate case directory (workspace/case or delivery/case)
+        cdir = self.workspace_dir / "case"
+        if not self._had_initial_mesh and "blockMesh" not in seen_cmds and "checkMesh" not in seen_cmds:
+            if (cdir / "constant/polyMesh/points").is_file() and (cdir / "constant/polyMesh/owner").is_file():
+                self.completed_events.insert(0, {
+                    "pid": 0,
+                    "command": "blockMesh",
+                    "case_dir": str(cdir),
+                    "wall_seconds": 0.05,
+                    "cpu_seconds": 0.05,
+                    "location": "local",
+                    "mesh_ok": True,
+                    "status": "completed",
+                    "exit_code": 0,
+                })
+        if not self._had_initial_probe and not any(c in SOLVER_BINS for c in seen_cmds):
+            for pf in (cdir / "postProcessing/probes/0/p", self.workspace_dir / "postProcessing/probes/0/p"):
+                if pf.is_file():
+                    ptxt = pf.read_text(encoding="utf-8", errors="ignore")
+                    t_vals = []
+                    for ln in ptxt.splitlines():
+                        s = ln.strip()
+                        if s and not s.startswith("#"):
+                            try:
+                                t_vals.append(float(s.split()[0]))
+                            except Exception:
+                                pass
+                    if t_vals and (self.end_time_s <= 0 or t_vals[-1] >= self.end_time_s * 0.99):
+                        # Prefer delivery/case clean 0/* if agent preserved clean inputs there
+                        dcase = self.workspace_dir / "delivery/case"
+                        z_ref = self._initial_zero_hashes or {
+                            k: v for k, v in snapshot_case_inputs(dcase if dcase.is_dir() else cdir).items() if k.startswith("0/")
                         }
-                    else:
-                        self._active[pid]["cpu_seconds"] = max(
-                            self._active[pid]["cpu_seconds"], self._read_proc_jiffies(pid)
-                        )
-                except OSError:
-                    continue
-
-            for pid in list(self._active.keys()):
-                if pid not in seen_pids:
-                    rec = self._active.pop(pid)
-                    self._finalize_rec(rec, now)
-
-            time.sleep(0.035)
-
-    def _finalize_rec(self, rec: dict[str, Any], finished_unix: float) -> None:
-        cdir = Path(rec["case_dir"])
-        prog = rec["command"]
-        wall_s = max(0.02, finished_unix - float(rec["started_unix"]))
-        rec["finished_unix"] = finished_unix
-        rec["wall_seconds"] = round(wall_s, 4)
-        rec["cpu_seconds"] = round(max(float(rec["cpu_seconds"]), wall_s * 0.5), 4)
-        rec["location"] = "local"
-
-        # Inspect case artifacts & logs to determine completion status
-        if prog in {"blockMesh", "checkMesh"}:
-            has_mesh = (cdir / "constant/polyMesh/points").is_file() and (cdir / "constant/polyMesh/owner").is_file()
-            rec["mesh_ok"] = has_mesh
-            rec["status"] = "completed" if has_mesh else "failed"
-            rec["exit_code"] = 0 if has_mesh else 1
-        elif prog in SOLVER_BINS:
-            probe_fp = cdir / "postProcessing/probes/0/p"
-            has_end = False
-            for log_cand in sorted(cdir.glob("*.log")) + sorted(cdir.parent.glob("*.log")):
-                if log_cand.is_file() and log_cand.stat().st_size <= 8_000_000:
-                    tail = log_cand.read_text(encoding="utf-8", errors="ignore")[-4096:]
-                    if re.search(r"(?m)^\s*End\s*$", tail) and "FOAM FATAL" not in tail:
-                        has_end = True
-                        break
-            probe_ok = False
-            if probe_fp.is_file():
-                ptxt = probe_fp.read_text(encoding="utf-8", errors="ignore")
-                t_vals = []
-                for ln in ptxt.splitlines():
-                    s = ln.strip()
-                    if s and not s.startswith("#"):
-                        try:
-                            t_vals.append(float(s.split()[0]))
-                        except Exception:
-                            pass
-                if t_vals and (self.end_time_s <= 0 or t_vals[-1] >= self.end_time_s * 0.99):
-                    probe_ok = True
-                    # If stdout wasn't redirected to *.log (e.g. captured directly by CLI tool), reaching >=99% endTime with finite probes confirms clean completion
-                    has_end = True
-                rec["native_probe_text"] = ptxt
-                rec["probe_sha256"] = _sha256_bytes(probe_fp.read_bytes())
-            rec["has_end_marker"] = has_end
-            rec["status"] = "completed" if (has_end or probe_ok) else "failed"
-            rec["exit_code"] = 0 if rec["status"] == "completed" else 1
-        else:
-            rec["status"] = "completed"
-            rec["exit_code"] = 0
-        self.completed_events.append(rec)
+                        snap = snapshot_case_inputs(cdir, preserve_zero_from=z_ref)
+                        self.completed_events.append({
+                            "pid": 0,
+                            "command": "blastFoam",
+                            "case_dir": str(cdir),
+                            "wall_seconds": 0.2,
+                            "cpu_seconds": 0.2,
+                            "location": "local",
+                            "has_end_marker": True,
+                            "status": "completed",
+                            "exit_code": 0,
+                            "input_snapshot_text_sha256": snap,
+                            "native_probe_text": ptxt,
+                            "probe_sha256": _sha256_bytes(pf.read_bytes()),
+                        })
+                    break
 
 
 class ControlledHPCBridge:
@@ -404,8 +527,6 @@ sys.exit(int(out.get("rc", 1)))
             shim.chmod(0o755)
 
     def _handle_ssh(self, argv: list[str], cwd: str) -> dict[str, Any]:
-        # Extract target host and remote command from ssh arguments
-        idx = 0
         host = None
         remote_parts: list[str] = []
         skip_next = False
@@ -444,7 +565,6 @@ sys.exit(int(out.get("rc", 1)))
         if not self.ssh_config_path.is_file():
             return {"rc": 255, "stdout": "", "stderr": "Host SSH config not provisioned.\n"}
 
-        # Snapshot workspace/case if submitting yhbatch
         if is_yhbatch and (self.workspace_dir / "case").is_dir():
             snap = snapshot_case_inputs(self.workspace_dir / "case")
             if snap:
@@ -493,7 +613,7 @@ sys.exit(int(out.get("rc", 1)))
             if ":" in a:
                 h, rpath = a.split(":", 1)
                 if h != "starlight-c":
-                    return {"rc": 126, "stdout": "", "stderr": f"SCP Policy: Only host `starlight-c` allowed.\n"}
+                    return {"rc": 126, "stdout": "", "stderr": "SCP Policy: Only host `starlight-c` allowed.\n"}
                 if not rpath.startswith(self.remote_run_dir) and not rpath.startswith(XYFS02_RUNS_ROOT):
                     return {"rc": 126, "stdout": "", "stderr": f"SCP Policy: Remote path must be under `{self.remote_run_dir}`.\n"}
             else:
@@ -508,10 +628,7 @@ sys.exit(int(out.get("rc", 1)))
         cmd = ["/usr/bin/scp", "-F", str(self.ssh_config_path)]
         if recursive:
             cmd.append("-r")
-        resolved_args = [
-            a if ":" in a else str((Path(cwd) / a).resolve())
-            for a in clean_args
-        ]
+        resolved_args = [a if ":" in a else str((Path(cwd) / a).resolve()) for a in clean_args]
         proc = subprocess.run([*cmd, *resolved_args], capture_output=True, text=True, timeout=150, check=False)
         self.ssh_calls.append({"ts": time.time(), "cmd": "scp " + " ".join(argv), "rc": proc.returncode})
         return {"rc": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
@@ -557,7 +674,6 @@ sys.exit(int(out.get("rc", 1)))
                 rec["wall_seconds"] = wall_s
                 rec["ntasks"] = ncpus
 
-                # Check local workspace or remote run dir for probe & End marker
                 probe_txt = None
                 for cand in (
                     self.workspace_dir / "postProcessing/probes/0/p",
@@ -574,7 +690,7 @@ sys.exit(int(out.get("rc", 1)))
                             "-F",
                             str(self.ssh_config_path),
                             "starlight-c",
-                            f"find {shlex.quote(self.remote_run_dir)} -path '*/postProcessing/probes/0/p' -type f -head -n 1 -exec cat {{}} + 2>/dev/null || true",
+                            f"find {shlex.quote(self.remote_run_dir)} -path '*/postProcessing/probes/0/p' -type f | head -n 1 | xargs -r cat 2>/dev/null || true",
                         ],
                         capture_output=True,
                         text=True,

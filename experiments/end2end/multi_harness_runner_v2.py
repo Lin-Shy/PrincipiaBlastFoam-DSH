@@ -708,6 +708,7 @@ def run_single_task_variant(
     cond = json.loads(members["conditions.json"].decode("utf-8"))
 
     use_isolated_uid = has_eval_runner_isolation()
+    run_under_eval_uid = bool(use_isolated_uid and not vspec["use_simulation_cli"])
     runs_base = Path("/var/tmp/c3-eval-runs") if use_isolated_uid else (batch_root / "tasks")
     arm_dir = runs_base / f"{batch_root.name}_{task_id}_{variant_name}"
     if arm_dir.exists():
@@ -766,21 +767,37 @@ def run_single_task_variant(
             hpc_cfg_fp.write_text(json.dumps(build_hpc_config(tier, task_id, hpc_jobs_max, hpc_ledger), indent=2), encoding="utf-8")
             hpc_cfg_str = str(hpc_cfg_fp)
     else:
-        local_auditor = LocalProcessTreeAuditor(ws_dir, float(cond.get("end_time_s") or 0.0))
+        local_auditor = LocalProcessTreeAuditor(
+            ws_dir,
+            float(cond.get("end_time_s") or 0.0),
+            run_as_user="eval_runner" if run_under_eval_uid else None,
+        )
         local_auditor.start()
         hpc_bridge = ControlledHPCBridge(arm_dir, task_id, variant_name, hpc_jobs_max)
         hpc_bridge.start()
 
-    app_root = (OPT_EVAL_RUNTIME / "principia-app") if use_isolated_uid else APP
-    rt_bin = (OPT_EVAL_RUNTIME / "runtime/bin") if use_isolated_uid else (WS / "runtime/bin")
-    py_exe = str((OPT_EVAL_RUNTIME / "venv/bin/python") if use_isolated_uid else (WS / ".venv/bin/python"))
+    app_root = (OPT_EVAL_RUNTIME / "principia-app") if run_under_eval_uid else APP
+    rt_bin = (OPT_EVAL_RUNTIME / "runtime/bin") if run_under_eval_uid else (WS / "runtime/bin")
+    cli_bin = (
+        OPT_EVAL_RUNTIME / "runtime/cli-harnesses/node_modules/.bin"
+        if run_under_eval_uid
+        else WS / "runtime/cli-harnesses/node_modules/.bin"
+    )
+    py_exe = str((OPT_EVAL_RUNTIME / "venv/bin/python") if run_under_eval_uid else (WS / ".venv/bin/python"))
     dsh_cli_js = (
-        OPT_EVAL_RUNTIME / "deepseek-harness/packages/cli/bin/dsh.js"
-        if use_isolated_uid
-        else WS / "deepseek-harness/packages/cli/bin/dsh.js"
+        OPT_EVAL_RUNTIME / "deepseek-harness/apps/cli/lib/bin.js"
+        if run_under_eval_uid
+        else WS / "deepseek-harness/apps/cli/lib/bin.js"
     )
 
-    path_parts = [str(rt_bin), "/opt/c3-eval-runtime/venv/bin" if use_isolated_uid else str(WS / ".venv/bin"), "/usr/local/bin", "/usr/bin", "/bin"]
+    path_parts = [
+        str(cli_bin),
+        str(rt_bin),
+        "/opt/c3-eval-runtime/venv/bin" if run_under_eval_uid else str(WS / ".venv/bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
     if hpc_bridge is not None:
         path_parts.insert(0, str(hpc_bridge.audit_bin))
 
@@ -833,7 +850,7 @@ def run_single_task_variant(
             "DISABLE_ERROR_REPORTING": "1",
         })
         cmd_argv = [
-            str(rt_bin / "claude"),
+            str(cli_bin / "claude"),
             "--bare",
             "-p",
             "--dangerously-skip-permissions",
@@ -873,10 +890,12 @@ def run_single_task_variant(
         oc_cfg_fp.write_text(json.dumps(oc_cfg, indent=2), encoding="utf-8")
         base_env["OPENCODE_CONFIG"] = str(oc_cfg_fp)
         cmd_argv = [
-            str(rt_bin / "opencode"),
+            str(cli_bin / "opencode"),
             "run",
             "--pure",
             "--auto",
+            "--title",
+            task_id,
             "--format",
             "json",
             "-m",
@@ -886,8 +905,8 @@ def run_single_task_variant(
     else:
         raise ValueError(f"Unsupported engine: {engine}")
 
-    if use_isolated_uid and not vspec["use_simulation_cli"]:
-        # Grant eval_runner ownership of arm_dir so it runs completely unprivileged with zero access to /home/agent!
+    if run_under_eval_uid:
+        # Grant eval_runner full access inside arm_dir; zero access to /home/agent!
         subprocess.run(["chmod", "-R", "a+rwX", str(arm_dir)], check=True)
         env_kv = [f"{k}={v}" for k, v in base_env.items()]
         exec_argv = ["sudo", "-n", "-u", "eval_runner", "env", "-i", *env_kv, *cmd_argv]
@@ -926,6 +945,12 @@ def run_single_task_variant(
     finally:
         server.shutdown()
         server.server_close()
+        if run_under_eval_uid:
+            subprocess.run(
+                ["sudo", "-n", "-u", "eval_runner", "find", str(arm_dir), "-user", "eval_runner", "-exec", "chmod", "a+rX", "{}", "+"],
+                cwd="/",
+                check=False,
+            )
         if local_auditor is not None:
             local_auditor.stop()
         if hpc_bridge is not None:

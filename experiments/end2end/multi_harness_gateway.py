@@ -585,6 +585,15 @@ def serve_multi_harness_gate(gate: MultiHarnessGate) -> ThreadingHTTPServer:
                 return
 
             if clean_path in ("/v1/chat/completions", "/chat/completions"):
+                msgs_chk = body.get("messages") or []
+                if msgs_chk and "You are a title generator." in str(msgs_chk[0].get("content", "")):
+                    want_s = bool(body.get("stream", True))
+                    if want_s:
+                        c = {"id": "title-local", "model": gate.model, "choices": [{"index": 0, "delta": {"content": "C3B Session"}, "finish_reason": "stop"}]}
+                        self._send_bytes(200, "text/event-stream", f"data: {json.dumps(c)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                    else:
+                        self._send_bytes(200, "application/json", json.dumps({"id": "title-local", "object": "chat.completion", "model": gate.model, "choices": [{"index": 0, "message": {"role": "assistant", "content": "C3B Session"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}).encode("utf-8"))
+                    return
                 want_stream = bool(body.get("stream", True))
                 try:
                     raw_sse, parsed = gate.call_openai_core(body, protocol="openai_chat")
