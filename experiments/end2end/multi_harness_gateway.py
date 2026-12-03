@@ -387,6 +387,7 @@ class MultiHarnessGate:
         self.lock = threading.Lock()
         self.events: list[dict[str, Any]] = []
         self.closed = False
+        self._consecutive_unknowns = 0
         self.token = secrets.token_urlsafe(32)
         # Cache reasoning_content by tool_call_id so clients that strip thinking blocks still satisfy DeepSeek multi-turn API
         self._reasoning_by_tool_call_id: dict[str, str] = {}
@@ -468,13 +469,16 @@ class MultiHarnessGate:
                         if tc.get("id"):
                             self._reasoning_by_tool_call_id[str(tc["id"])] = parsed["reasoning_content"]
                 row.update(state="settled", usage=norm_u)
+                self._consecutive_unknowns = 0
                 if norm_u["completion_tokens"] > body["max_tokens"]:
                     row["state"] = "provider_limit_violation"
                     self.closed = True
                 return raw, parsed
             except Exception as error:
                 row.update(state="unknown", error_type=type(error).__name__)
-                self.closed = True
+                self._consecutive_unknowns += 1
+                if self._consecutive_unknowns >= 2:
+                    self.closed = True
                 raise
             finally:
                 row["end_unix"] = time.time()
@@ -517,11 +521,12 @@ def serve_multi_harness_gate(gate: MultiHarnessGate) -> ThreadingHTTPServer:
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_error_json(self, status: int, code: str, anthropic_fmt: bool = False) -> None:
+        def _send_error_json(self, status: int, code: str, anthropic_fmt: bool = False, detail: str | None = None) -> None:
+            msg = detail or f"Gateway stopped request ({code})."
             if anthropic_fmt:
-                payload = {"type": "error", "error": {"type": code, "message": f"Gateway stopped request ({code})."}}
+                payload = {"type": "error", "error": {"type": code, "message": msg}}
             else:
-                payload = {"error": {"code": code, "type": code, "message": f"Gateway stopped request ({code})."}}
+                payload = {"error": {"code": code, "type": code, "message": msg}}
             self._send_bytes(status, "application/json", json.dumps(payload).encode("utf-8"))
 
         def do_GET(self) -> None:
@@ -565,7 +570,7 @@ def serve_multi_harness_gate(gate: MultiHarnessGate) -> ThreadingHTTPServer:
                 try:
                     _, parsed = gate.call_openai_core(oai_req, protocol="anthropic_messages")
                 except PermissionError as exc:
-                    self._send_error_json(429, str(exc), anthropic_fmt=True)
+                    self._send_error_json(400, "invalid_request_error", anthropic_fmt=True, detail=f"Gateway stopped request ({exc}).")
                     return
                 except urllib.error.HTTPError as exc:
                     self._send_error_json(exc.code if 400 <= exc.code <= 599 else 502, "upstream_http_error", anthropic_fmt=True)
@@ -598,7 +603,7 @@ def serve_multi_harness_gate(gate: MultiHarnessGate) -> ThreadingHTTPServer:
                 try:
                     raw_sse, parsed = gate.call_openai_core(body, protocol="openai_chat")
                 except PermissionError as exc:
-                    self._send_error_json(409, str(exc), anthropic_fmt=False)
+                    self._send_error_json(400, "invalid_request_error", anthropic_fmt=False, detail=f"Gateway stopped request ({exc}).")
                     return
                 except urllib.error.HTTPError as exc:
                     self._send_error_json(exc.code if 400 <= exc.code <= 599 else 502, "upstream_http_error", anthropic_fmt=False)

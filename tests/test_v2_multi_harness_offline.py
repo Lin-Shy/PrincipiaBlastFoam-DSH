@@ -148,10 +148,10 @@ def test_multi_harness_gateway_openai_and_anthropic_thinking(tmp_path: Path) -> 
             assert j["choices"][0]["message"]["content"] == "Final answer OK"
             assert j["usage"]["reasoning_tokens"] == 20
 
-        # 4. 3rd request must fail closed (409/429 budget exhausted)
+        # 4. 3rd request must fail closed (non-retryable 400 budget exhausted)
         with pytest.raises(urllib.error.HTTPError) as exc_info:
             urllib.request.urlopen(req_oai, timeout=10)
-        assert exc_info.value.code == 409
+        assert exc_info.value.code == 400
     finally:
         srv.shutdown()
         srv.server_close()

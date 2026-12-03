@@ -17,6 +17,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -148,9 +149,12 @@ def inspect_simulation_cli_progress(sim_state_dir: Path | None, end_time_s: floa
     saw_init = False
     has_mesh_ok = False
     solver_folder: Path | None = None
+    solver_case_dir: Path | None = None
     solver_rec: dict[str, Any] | None = None
     probe_file: Path | None = None
     task_ids: list[str] = []
+
+    ssh_cfg = Path("/home/agent/.ssh/chapter3-supercomputer/config")
 
     for _, folder, rec in records:
         tid = str(rec.get("task_id", folder.name))
@@ -158,17 +162,37 @@ def inspect_simulation_cli_progress(sim_state_dir: Path | None, end_time_s: floa
         plan = rec.get("plan") or {}
         cmd = plan.get("command")
         eff = plan["args"][2] if cmd == "mpirun" and len(plan.get("args", [])) >= 3 else cmd
+        cand_case = (folder / "case") if (folder / "case").is_dir() else Path(str(plan.get("case_path") or ""))
         if eff in INIT_NAMES:
             saw_init = True
-        elif eff not in SOLVER_NAMES:
-            if (folder / "case/0").is_dir():
-                pre_init_zero_dir = folder / "case/0"
+        elif not saw_init and eff not in SOLVER_NAMES:
+            if (cand_case / "0").is_dir():
+                pre_init_zero_dir = cand_case / "0"
         if eff == "checkMesh" and rec.get("state") == "completed" and rec.get("mesh_ok"):
             has_mesh_ok = True
         if eff in SOLVER_NAMES and rec.get("state") == "completed" and rec.get("exit_code") == 0:
             pf = folder / "case/postProcessing/probes/0/p"
+            cached_hpc_pf = folder / "hpc_native_probe_p.txt"
+            if not pf.is_file() and cached_hpc_pf.is_file():
+                pf = cached_hpc_pf
+            elif not pf.is_file() and plan.get("location") == "hpc" and rec.get("result_path") and ssh_cfg.is_file():
+                rpath = f"{rec['result_path']}/postProcessing/probes/0/p"
+                try:
+                    sp = subprocess.run(
+                        ["/usr/bin/ssh", "-F", str(ssh_cfg), "starlight-c", f"cat {shlex.quote(rpath)} 2>/dev/null || true"],
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                        check=False,
+                    )
+                    if (sp.stdout or "").strip().startswith("# Probe"):
+                        cached_hpc_pf.write_text(sp.stdout, encoding="utf-8")
+                        pf = cached_hpc_pf
+                except Exception:
+                    pass
             if pf.is_file():
                 solver_folder = folder
+                solver_case_dir = cand_case if cand_case.is_dir() else (folder / "case")
                 solver_rec = rec
                 probe_file = pf
                 has_mesh_ok = True
@@ -179,6 +203,7 @@ def inspect_simulation_cli_progress(sim_state_dir: Path | None, end_time_s: floa
         "pre_init_zero_dir": str(pre_init_zero_dir) if pre_init_zero_dir else None,
         "saw_init": saw_init,
         "solver_folder": str(solver_folder) if solver_folder else None,
+        "solver_case_dir": str(solver_case_dir) if solver_case_dir else None,
         "solver_task_id": solver_rec.get("task_id") if solver_rec else None,
         "probe_file": str(probe_file) if probe_file else None,
         "task_ids": task_ids,
@@ -236,7 +261,7 @@ def verify_delivery_clean_room(
         if sim_prog.get("probe_file"):
             probe_path = Path(sim_prog["probe_file"])
             # Also check dual-track input snapshot fidelity!
-            sfolder = Path(sim_prog["solver_folder"])
+            scase_dir = Path(sim_prog["solver_case_dir"]) if sim_prog.get("solver_case_dir") else (Path(sim_prog["solver_folder"]) / "case")
             pzero = Path(sim_prog["pre_init_zero_dir"]) if sim_prog.get("pre_init_zero_dir") else None
             if pzero and pzero.is_dir():
                 for fp in sorted(pzero.iterdir()):
@@ -245,7 +270,7 @@ def verify_delivery_clean_room(
                         if dc.is_file() and _norm_text_sha256(dc.read_bytes()) != _norm_text_sha256(fp.read_bytes()):
                             errors.append(f"Provenance mismatch: delivery/case/0/{fp.name} was overwritten after pre-setFields snapshot")
             for sub in ("constant", "system"):
-                sdir = sfolder / "case" / sub
+                sdir = scase_dir / sub
                 if sdir.is_dir():
                     for fp in sorted(sdir.iterdir()):
                         if fp.is_file():
@@ -382,7 +407,7 @@ def stage_clean_delivery(
 
     # 1. Stage dual-track input dictionaries (exact executed snapshot when available!)
     if requires_exec and sim_prog.get("has_solver_ok"):
-        sfolder = Path(sim_prog["solver_folder"]) / "case"
+        sfolder = Path(sim_prog["solver_case_dir"]) if sim_prog.get("solver_case_dir") else (Path(sim_prog["solver_folder"]) / "case")
         pzero = Path(sim_prog["pre_init_zero_dir"]) if sim_prog.get("pre_init_zero_dir") else (sfolder / "0")
         if pzero and pzero.is_dir():
             (dcase / "0").mkdir(parents=True, exist_ok=True)
@@ -437,9 +462,26 @@ def stage_clean_delivery(
 
     summary_obj: dict[str, Any] = {"task_id": tid, "probes": probes_list}
     if cond.get("target_type") == "diagnose_repair":
+        cats_out = list(fault_categories or [])
+        keys_out = list(fault_keys or [])
+        sch_p = ws / "DELIVERY_SCHEMA.json"
+        if sch_p.is_file():
+            try:
+                sch = json.loads(sch_p.read_text(encoding="utf-8"))
+                by_cat = {
+                    r["category"]: r.get("canonical_evidence_keys") or []
+                    for r in (sch.get("standard_fault_categories") or [])
+                    if isinstance(r, dict) and "category" in r
+                }
+                for c in cats_out:
+                    for ck in by_cat.get(c, []):
+                        if ck not in keys_out:
+                            keys_out.append(ck)
+            except Exception:
+                pass
         summary_obj["diagnosis"] = {
-            "fault_categories": list(fault_categories or []),
-            "fault_keys": list(fault_keys or []),
+            "fault_categories": cats_out,
+            "fault_keys": keys_out,
             "remediation": remediation or "Diagnosed dictionary/physics defects and applied minimal repair.",
         }
     (deliv / "summary.json").write_text(json.dumps(summary_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

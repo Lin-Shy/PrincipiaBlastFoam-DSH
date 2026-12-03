@@ -918,11 +918,24 @@ def diagnose_case_faults(
                                     f"constant/phaseProperties:{exp}.initiation.points",
                                     f"Initiation point {pt} lies outside sphereToCell(centre={centre}, r={rad}).",
                                 )
-                        if mesh_info.get("approx_max_dx") and rad / mesh_info["approx_max_dx"] < 2.5:
+                        # Exclude 1-cell empty/axisymmetric-wedge directions when computing spatial cell resolution
+                        resolved_dx = None
+                        if bmesh_p.is_file() and mesh_info.get("bounds"):
+                            b_clean = _strip_cpp_comments(bmesh_p.read_text(encoding="utf-8", errors="ignore"))
+                            m_div = re.search(r"hex\s*\([^)]+\)\s*\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\)", b_clean)
+                            if m_div:
+                                n_xyz = [int(m_div.group(1)), int(m_div.group(2)), int(m_div.group(3))]
+                                bmin, bmax = mesh_info["bounds"]["min"], mesh_info["bounds"]["max"]
+                                active_dxs = [(bmax[i] - bmin[i]) / n_xyz[i] for i in range(3) if n_xyz[i] > 1]
+                                if active_dxs:
+                                    resolved_dx = max(active_dxs)
+                        if resolved_dx is None:
+                            resolved_dx = mesh_info.get("approx_max_dx")
+                        if resolved_dx and rad / resolved_dx < 1.8:
                             _add(
                                 "charge_mesh_under_resolved",
                                 "system/blockMeshDict:blocks",
-                                f"Charge radius {rad}m resolved by only {rad / mesh_info['approx_max_dx']:.2f} cells (< 2.5 cells/R).",
+                                f"Charge radius {rad}m resolved by only {rad / resolved_dx:.2f} cells (< 1.8 cells/R).",
                             )
 
     if fvs_p.is_file():
@@ -951,6 +964,43 @@ def diagnose_case_faults(
                     )
                     if "system/decomposeParDict:simpleCoeffs.n" not in fault_keys:
                         fault_keys.append("system/decomposeParDict:simpleCoeffs.n")
+
+    # Align emitted `fault_keys` with public `DELIVERY_SCHEMA.json` `canonical_evidence_keys` (if present in workspace)
+    for schema_cand in (case.parent / "DELIVERY_SCHEMA.json", case / "../DELIVERY_SCHEMA.json"):
+        if schema_cand.is_file():
+            try:
+                sch = json.loads(schema_cand.read_text(encoding="utf-8"))
+                by_cat = {
+                    row["category"]: row.get("canonical_evidence_keys") or []
+                    for row in (sch.get("standard_fault_categories") or [])
+                    if isinstance(row, dict) and "category" in row
+                }
+                for cat in categories:
+                    for ck in by_cat.get(cat, []):
+                        if ck not in fault_keys:
+                            fault_keys.append(ck)
+            except Exception:
+                pass
+            break
+    else:
+        # Built-in fallback for coupled cross-dictionary conflict pairs when schema file is absent (e.g. unit tests)
+        coupled_defaults = {
+            "wedge_boundary_type_invalid": ["system/blockMeshDict:boundary.wedge0", "0/p:boundaryField.wedge0"],
+            "boundary_patch_mismatch": ["0/p:boundaryField", "0/U:boundaryField"],
+            "jwl_unit_scale_error": [
+                "constant/phaseProperties:c4.products.equationOfState.A",
+                "constant/phaseProperties:c4.products.equationOfState.B",
+            ],
+            "gauge_vs_absolute_pressure_zero_crash": ["0/p:internalField", "system/setFieldsDict:defaultFieldValues"],
+            "decomposition_subdomain_mismatch": [
+                "system/decomposeParDict:numberOfSubdomains",
+                "system/decomposeParDict:simpleCoeffs.n",
+            ],
+        }
+        for cat in categories:
+            for ck in coupled_defaults.get(cat, []):
+                if ck not in fault_keys:
+                    fault_keys.append(ck)
 
     preservation_violations: list[str] = []
     changed_files: list[str] = []

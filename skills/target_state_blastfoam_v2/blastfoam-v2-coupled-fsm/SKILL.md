@@ -20,7 +20,7 @@ Follow the strict 5-stage workflow to maximize physical accuracy and never exhau
      1) `execute(command="blockMesh", args=[], case_path="case")`
      2) `execute(command="checkMesh", args=[], case_path="<prev_result_path>")`
      3) `execute(command="setFields", args=[], case_path="<prev_result_path>")` (when `system/setFieldsDict` exists)
-     4) `execute(command="blastFoam", args=[], case_path="<prev_result_path>", resources={"cpus": 4, "memory_mib": 3072, "short_test": True}, timeout_seconds=180)`
+     4) `execute(command="blastFoam", args=[], case_path="<prev_result_path>", resources={"cpus": 2, "memory_mib": 2048, "short_test": True}, timeout_seconds=180)`
    - For `hpc_parallel` via `simulation_cli`: run `blockMesh`, `checkMesh`, `setFields`, and `decomposePar` locally (if <=100k cells) chaining `result_path`, then submit `execute(command="mpirun", args=["-np", "<mpi_subdomains>", "blastFoam"], case_path="<decomposed_result_path>", location="hpc", timeout_seconds=1200)`, and wait via `status(task_id=...)` until `state == "completed"`.
 5. **Immediate Clean-Room Delivery Staging & Exit**:
    - Call `stage_clean_delivery(case_path="case", fault_categories=[...], fault_keys=[...], remediation="...", readme_notes="...")` followed by `verify_delivery_clean_room()`.

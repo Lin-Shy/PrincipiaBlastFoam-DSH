@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shlex
 import shutil
 import subprocess
 import sys
@@ -88,17 +89,17 @@ VARIANT_SPECS: dict[str, dict[str, Any]] = {
         "use_principia_domain": True,
         "coupled_smoke": True,
         "fsm_gate": True,
-        "ch2_kg": False,
+        "ch2_kg": True,
         "thinking": True,
     },
-    # ---- Controlled In-Domain Explosion Benchmark Ablations ----
+    # ---- Controlled In-Domain Explosion Benchmark Ablations (single-factor orthogonal drops from full_v2) ----
     "full_v2": {
         "engine": "dsh",
         "use_simulation_cli": True,
         "use_principia_domain": True,
         "coupled_smoke": True,
         "fsm_gate": True,
-        "ch2_kg": False,
+        "ch2_kg": True,
         "thinking": True,
     },
     "no_coupled_smoke_prior": {
@@ -107,7 +108,7 @@ VARIANT_SPECS: dict[str, dict[str, Any]] = {
         "use_principia_domain": True,
         "coupled_smoke": False,
         "fsm_gate": True,
-        "ch2_kg": False,
+        "ch2_kg": True,
         "thinking": True,
     },
     "no_fsm_gate": {
@@ -116,12 +117,21 @@ VARIANT_SPECS: dict[str, dict[str, Any]] = {
         "use_principia_domain": True,
         "coupled_smoke": True,
         "fsm_gate": False,
-        "ch2_kg": False,
+        "ch2_kg": True,
         "thinking": True,
     },
     "no_simulation_cli": {
         "engine": "dsh",
         "use_simulation_cli": False,
+        "use_principia_domain": True,
+        "coupled_smoke": True,
+        "fsm_gate": True,
+        "ch2_kg": True,
+        "thinking": True,
+    },
+    "no_ch2_kg": {
+        "engine": "dsh",
+        "use_simulation_cli": True,
         "use_principia_domain": True,
         "coupled_smoke": True,
         "fsm_gate": True,
@@ -143,7 +153,7 @@ VARIANT_SPECS: dict[str, dict[str, Any]] = {
         "use_principia_domain": True,
         "coupled_smoke": True,
         "fsm_gate": True,
-        "ch2_kg": False,
+        "ch2_kg": True,
         "thinking": False,
     },
 }
@@ -170,11 +180,12 @@ PRINCIPIA_V2_PROMPT = """You are executing a target-state OpenFOAM-9 / blastFoam
 
 Read `TASK.md`, `DELIVERY_SCHEMA.json`, `conditions.json`, and `runtime/RUNTIME.md` first, then execute the 5-stage workflow:
 1. Align & Model/Diagnose:
+   - When `query_public_blastfoam_kg` is available, consult it for authoritative OpenFOAM-9 / blastFoam dictionary syntax, JWL equationOfState, and boundary condition rules.
    - If `target_type == "end_to_end"`, call `synthesize_coupled_case` (if available) to build a coupled multi-dictionary baseline from `conditions.json`, then inspect/adjust boundary conditions (e.g. closed vs open tube ends) to match `TASK.md`.
    - If `target_type == "diagnose_repair"`, call `diagnose_case_faults` FIRST on the initial `case/` to record canonical `fault_categories` and `fault_keys` matching `DELIVERY_SCHEMA.json`, then apply minimal surgical edits without modifying `must_preserve_public_files`.
    - If `execution_route == "local_archive_readout"`, do NOT run meshing or solvers; proceed straight to delivery staging!
 2. Pre-Solve Check: Call `blast_preflight_check` (plus `micro_smoke_probe` and `physics_envelope_prior` when available) to eliminate dictionary, mesh-concavity, patch, JWL, or CFL errors prior to full solving.
-3. Solve: Execute meshing, `setFields`, `decomposePar` (for HPC MPI), and `blastFoam` via `simulation_cli` (chaining `result_path`, passing `resources={"cpus": 4, "memory_mib": 3072, "short_test": True}, timeout_seconds=180` for `linux_local` solves), or follow `runtime/CLUSTER_GUIDE.md` if `simulation_cli` is not mounted.
+3. Solve: Execute meshing, `setFields`, `decomposePar` (for HPC MPI), and `blastFoam` via `simulation_cli` (chaining `result_path`, passing `resources={"cpus": 2, "memory_mib": 2048, "short_test": True}, timeout_seconds=180` for `linux_local` solves), or follow `runtime/CLUSTER_GUIDE.md` if `simulation_cli` is not mounted.
 4. Stage & Verify Clean-Room Delivery: Call `stage_clean_delivery` (passing `fault_categories` and `fault_keys` for `diagnose_repair`) and `verify_delivery_clean_room` (or manually write and verify `delivery/{case,postprocess.py,summary.json,README.md}` if staging tools are disabled).
 5. Exit Cleanly: As soon as clean-room verification passes, stop calling tools and output your concise summary.
 """
@@ -350,7 +361,7 @@ def build_dsh_patch_v2(
                         ],
                         "compat": {"thinkingFormat": "deepseek"},
                         "timeoutMs": 240000,
-                        "retryPolicy": {"mode": "normal", "maxRetries": 0},
+                        "retryPolicy": {"mode": "normal", "maxRetries": 1},
                     }
                 }
             },
@@ -455,27 +466,62 @@ def assemble_v2_operator_receipt(
         _, inter_m, comp_m = mh._collect_interaction_and_compute_telemetry(arm_dir, task_records, ledger, attempt_index=1)
         inter_m["tokens"]["reasoning_tokens"] = rtok
 
-        # Reconstruct mesh_info & solver_info identically to multitier_harness
+        # Accurately parse Slurm `elapsed` (`HH:MM:SS` or `D-HH:MM:SS`) for HPC tasks when `finished_unix` is unset
+        hpc_wall_fix = 0.0
+        hpc_req_fix = 0.0
+        hpc_alloc_fix = 0.0
+        for _, _, rec in task_records:
+            plan = rec.get("plan") or {}
+            if plan.get("location") == "hpc":
+                el_str = str(rec.get("elapsed") or "").strip()
+                el_sec = 0.0
+                if el_str:
+                    days = 0
+                    if "-" in el_str:
+                        d_part, el_str = el_str.split("-", 1)
+                        days = int(d_part)
+                    hms = [int(x) for x in el_str.split(":") if x.isdigit()]
+                    if len(hms) == 3:
+                        el_sec = days * 86400 + hms[0] * 3600 + hms[1] * 60 + hms[2]
+                    elif len(hms) == 2:
+                        el_sec = hms[0] * 60 + hms[1]
+                if el_sec > 0:
+                    hpc_wall_fix += el_sec
+                    res_cfg = plan.get("resources") or {}
+                    nt = max(1, int(plan.get("ntasks") or res_cfg.get("cpus") or 8))
+                    hpc_req_fix += (el_sec / 3600.0) * nt
+                    hpc_alloc_fix += (el_sec / 3600.0) * max(64, nt)
+        if comp_m.get("hpc_wall_time_s", 0.0) <= 0.0 and hpc_wall_fix > 0.0:
+            comp_m["hpc_wall_time_s"] = round(hpc_wall_fix, 4)
+            comp_m["hpc_requested_core_hours"] = round(hpc_req_fix, 6)
+            comp_m["hpc_allocated_node_core_hours"] = round(hpc_alloc_fix, 6)
+
+        # Reconstruct mesh_info & solver_info supporting BOTH local and HPC `simulation_cli` executions
         pre_init_zero: dict[str, str] = {}
         solver_info = None
         mesh_info = None
         saw_init = False
+        ssh_cfg = Path("/home/agent/.ssh/chapter3-supercomputer/config")
         SOLVERS = {"blastFoam", "blastEulerFoam", "blastXiFoam", "blastReactingFoam", "rhoCentralFoam", "icoFoam"}
         INITS = {"setFields", "setRefinedFields"}
         for _, folder, rec in task_records:
-            cmd = rec.get("plan", {}).get("command")
-            eff = rec["plan"]["args"][2] if cmd == "mpirun" and len(rec["plan"].get("args", [])) >= 3 else cmd
-            if eff not in INITS and eff not in SOLVERS:
-                cz = folder / "case/0"
-                if cz.is_dir():
-                    pre_init_zero = {
-                        f"0/{fp.name}": mh.normalize_text_sha256(fp)
-                        for fp in sorted(cz.iterdir())
-                        if fp.is_file() and fp.name not in {"cellLevel", "pointLevel"}
-                    }
+            plan = rec.get("plan") or {}
+            cmd = plan.get("command")
+            eff = plan["args"][2] if cmd == "mpirun" and len(plan.get("args", [])) >= 3 else cmd
+            if eff in INITS or eff in SOLVERS:
+                break
+            cand_case = (folder / "case") if (folder / "case").is_dir() else Path(str(plan.get("case_path") or ""))
+            cz = cand_case / "0"
+            if cz.is_dir():
+                pre_init_zero = {
+                    f"0/{fp.name}": mh.normalize_text_sha256(fp)
+                    for fp in sorted(cz.iterdir())
+                    if fp.is_file() and fp.name not in {"cellLevel", "pointLevel"}
+                }
         for _, folder, rec in task_records:
-            cmd = rec.get("plan", {}).get("command")
-            eff = rec["plan"]["args"][2] if cmd == "mpirun" and len(rec["plan"].get("args", [])) >= 3 else cmd
+            plan = rec.get("plan") or {}
+            cmd = plan.get("command")
+            eff = plan["args"][2] if cmd == "mpirun" and len(plan.get("args", [])) >= 3 else cmd
             if eff in INITS:
                 saw_init = True
             if eff == "checkMesh":
@@ -486,7 +532,7 @@ def assemble_v2_operator_receipt(
                     "mesh_ok": rec.get("mesh_ok", False),
                 }
             if eff in SOLVERS:
-                csnap = folder / "case"
+                csnap = (folder / "case") if (folder / "case").is_dir() else Path(str(plan.get("case_path") or ""))
                 log_f = folder / "execution.log"
                 ltxt = log_f.read_text(encoding="utf-8", errors="replace") if log_f.is_file() else ""
                 has_end = bool("End" in ltxt and "FOAM FATAL" not in ltxt)
@@ -500,8 +546,24 @@ def assemble_v2_operator_receipt(
                         for fp in sorted((csnap / sub).iterdir()):
                             if fp.is_file():
                                 shashes[f"{sub}/{fp.name}"] = mh.normalize_text_sha256(fp)
-                pf = csnap / "postProcessing/probes/0/p"
-                ptxt = pf.read_text(encoding="utf-8") if pf.is_file() else None
+                pf = (folder / "case/postProcessing/probes/0/p")
+                cached_hpc_pf = folder / "hpc_native_probe_p.txt"
+                ptxt = pf.read_text(encoding="utf-8") if pf.is_file() else (cached_hpc_pf.read_text(encoding="utf-8") if cached_hpc_pf.is_file() else None)
+                if ptxt is None and plan.get("location") == "hpc" and rec.get("result_path") and ssh_cfg.is_file():
+                    rpath = f"{rec['result_path']}/postProcessing/probes/0/p"
+                    try:
+                        sp = subprocess.run(
+                            ["/usr/bin/ssh", "-F", str(ssh_cfg), "starlight-c", f"cat {shlex.quote(rpath)} 2>/dev/null || true"],
+                            capture_output=True,
+                            text=True,
+                            timeout=45,
+                            check=False,
+                        )
+                        if (sp.stdout or "").strip().startswith("# Probe"):
+                            cached_hpc_pf.write_text(sp.stdout, encoding="utf-8")
+                            ptxt = sp.stdout
+                    except Exception:
+                        pass
                 if ptxt and not has_end and rec.get("state") == "completed" and rec.get("exit_code") == 0:
                     has_end = True
                 solver_info = {
@@ -510,7 +572,7 @@ def assemble_v2_operator_receipt(
                     "effective_solver": eff,
                     "status": rec.get("state"),
                     "exit_code": rec.get("exit_code"),
-                    "location": rec.get("plan", {}).get("location"),
+                    "location": plan.get("location"),
                     "job_id": rec.get("job_id"),
                     "has_end_marker": has_end,
                     "input_snapshot_text_sha256": shashes,
@@ -708,7 +770,7 @@ def run_single_task_variant(
     cond = json.loads(members["conditions.json"].decode("utf-8"))
 
     use_isolated_uid = has_eval_runner_isolation()
-    run_under_eval_uid = bool(use_isolated_uid and not vspec["use_simulation_cli"])
+    run_under_eval_uid = bool(use_isolated_uid and not vspec["use_principia_domain"])
     runs_base = Path("/var/tmp/c3-eval-runs") if use_isolated_uid else (batch_root / "tasks")
     arm_dir = runs_base / f"{batch_root.name}_{task_id}_{variant_name}"
     if arm_dir.exists():
@@ -906,10 +968,10 @@ def run_single_task_variant(
         raise ValueError(f"Unsupported engine: {engine}")
 
     if run_under_eval_uid:
-        # Grant eval_runner full access inside arm_dir; zero access to /home/agent!
+        # Grant eval_runner full access inside arm_dir; zero access to /home/agent, plus PID-namespace isolation across workers!
         subprocess.run(["chmod", "-R", "a+rwX", str(arm_dir)], check=True)
         env_kv = [f"{k}={v}" for k, v in base_env.items()]
-        exec_argv = ["sudo", "-n", "-u", "eval_runner", "env", "-i", *env_kv, *cmd_argv]
+        exec_argv = ["sudo", "-n", "-u", "eval_runner", "unshare", "--user", "--pid", "--fork", "env", "-i", *env_kv, *cmd_argv]
         proc_env = None
     else:
         exec_argv = cmd_argv
@@ -947,7 +1009,7 @@ def run_single_task_variant(
         server.server_close()
         if run_under_eval_uid:
             subprocess.run(
-                ["sudo", "-n", "-u", "eval_runner", "find", str(arm_dir), "-user", "eval_runner", "-exec", "chmod", "a+rX", "{}", "+"],
+                ["sudo", "-n", "-u", "eval_runner", "find", str(arm_dir), "-user", "eval_runner", "!", "-type", "l", "-exec", "chmod", "a+rX", "{}", "+"],
                 cwd="/",
                 check=False,
             )
@@ -989,7 +1051,7 @@ def run_single_task_variant(
         "target_type": task_entry["target_type"],
         "variant": variant_name,
         "engine": engine,
-        "isolated_uid": bool(use_isolated_uid and not vspec["use_simulation_cli"]),
+        "isolated_uid": bool(use_isolated_uid and not vspec["use_principia_domain"]),
         "rc": rc,
         "timed_out": timed_out,
         "error": err_msg,
