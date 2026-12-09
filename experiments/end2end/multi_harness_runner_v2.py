@@ -190,7 +190,9 @@ Read `TASK.md`, `DELIVERY_SCHEMA.json`, `conditions.json`, and `runtime/RUNTIME.
    - If `target_type == "diagnose_repair"`, call `diagnose_case_faults` FIRST on the initial `case/` to record canonical `fault_categories` and `fault_keys` matching `DELIVERY_SCHEMA.json`, then apply minimal surgical edits without modifying `must_preserve_public_files`.
    - If `execution_route == "local_archive_readout"`, do NOT run meshing or solvers; proceed straight to delivery staging!
 2. Pre-Solve Check: Call `blast_preflight_check` (plus `micro_smoke_probe` and `physics_envelope_prior` when available) to eliminate dictionary, mesh-concavity, patch, JWL, or CFL errors prior to full solving.
-3. Solve: Execute meshing, `setFields`, `decomposePar` (for HPC MPI), and the target solver via `simulation_cli` (`execute`/`status`/`logs`, chaining `result_path`, passing `resources={"cpus": 2, "memory_mib": 2048, "short_test": True}, timeout_seconds=180` for `linux_local` solves), or follow `runtime/CLUSTER_GUIDE.md` if `simulation_cli` is not mounted. For `hpc_parallel` with `simulation_cli`, NEVER run local `bash` parallel MPI launches, `bash sleep` polling loops, or `pkill -f`; rely on `simulation_cli` `status(task_id=...)` (auto-wait up to 180s).
+3. Solve:
+   - ONLY when `execution_route == "linux_local"` (NEVER for `hpc_parallel`): run `blockMesh` -> `checkMesh` -> `setFields` -> target solver via `simulation_cli` chaining `result_path`, passing `resources={"cpus": 2, "memory_mib": 2048, "short_test": True}, timeout_seconds=180`.
+   - When `execution_route == "hpc_parallel"`: NEVER run local `short_test=True` solver loops, local `bash` parallel MPI launches, `bash sleep` polling loops, or `pkill -f`. Instead, use `micro_smoke_probe` ONLY for the 2-step pre-check, run `blockMesh` -> `checkMesh` -> `setFields` -> `decomposePar` locally chaining `result_path`, and immediately submit the parallel solver via `simulation_cli` with `location="hpc", timeout_seconds=1200` (without `-parallel` in `args`), then wait via `status(task_id=...)` (auto-wait up to 180s). Or follow `runtime/CLUSTER_GUIDE.md` if `simulation_cli` is not mounted.
 4. Stage & Verify Clean-Room Delivery: Call `stage_clean_delivery` (passing `fault_categories` and `fault_keys` for `diagnose_repair`) and `verify_delivery_clean_room` (or manually write and verify `delivery/{case,postprocess.py,summary.json,README.md}` if staging tools are disabled).
 5. Exit Cleanly: As soon as clean-room verification passes, stop calling tools and output your concise summary.
 """
@@ -218,8 +220,54 @@ def load_credentials() -> tuple[str, str, str]:
     return creds["CHAPTER3_BASE_URL"].rstrip("/"), creds["CHAPTER3_MODEL"], creds["CHAPTER3_API_KEY"]
 
 
+_PARTITION_LOCK = threading.Lock()
+_PARTITION_CACHE: dict[str, Any] = {"ts": 0.0, "partition": None}
+
+
+def select_best_hpc_partition(ssh_cfg: str, default_partition: str = "deimos") -> str:
+    """Pick idle-capacity Slurm partition (`phobos` vs `deimos`) with a 300s cache."""
+    now = time.monotonic()
+    with _PARTITION_LOCK:
+        if _PARTITION_CACHE["partition"] and (now - float(_PARTITION_CACHE["ts"])) < 300.0:
+            return str(_PARTITION_CACHE["partition"])
+    chosen = default_partition
+    if ssh_cfg and Path(ssh_cfg).is_file():
+        try:
+            sp = subprocess.run(
+                ["/usr/bin/ssh", "-F", ssh_cfg, "starlight-c", 'sinfo -h -p phobos,deimos -o "%P|%t|%D"'],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            idle: dict[str, int] = {}
+            for line in (sp.stdout or "").splitlines():
+                parts = line.strip().split("|")
+                if len(parts) != 3:
+                    continue
+                pname = parts[0].rstrip("*").strip()
+                state = parts[1].strip().lower()
+                try:
+                    cnt = int(parts[2].strip())
+                except ValueError:
+                    continue
+                if state == "idle":
+                    idle[pname] = idle.get(pname, 0) + cnt
+            if idle.get("phobos", 0) > idle.get("deimos", 0):
+                chosen = "phobos"
+            elif idle.get("deimos", 0) > 0:
+                chosen = "deimos"
+        except Exception:
+            chosen = default_partition
+    with _PARTITION_LOCK:
+        _PARTITION_CACHE["ts"] = time.monotonic()
+        _PARTITION_CACHE["partition"] = chosen
+    return chosen
+
+
 def build_hpc_config(tier: str, task_id: str, hpc_jobs_max: int, ledger_dir: Path) -> dict[str, Any]:
     cfg = json.loads(HPC_TEMPLATE.read_text(encoding="utf-8"))
+    cfg["partition"] = select_best_hpc_partition(str(cfg.get("ssh_config") or ""), str(cfg.get("partition") or "deimos"))
     cfg["mpi_launcher"] = "srun_pmix"
     cfg["mpi_verified"] = True
     cfg.setdefault("runtime_environment", {})["MPI_BUFFER_SIZE"] = "20000000"
@@ -1025,6 +1073,7 @@ def run_single_task_variant(
                     arm_dir / "simulation_cli_state",
                     float(cond.get("end_time_s") or 0.0),
                     ambient_pa=float(cond.get("ambient_pa") or 101325.0),
+                    execution_route=str(cond.get("execution_route") or ""),
                     refresh_hpc=False,
                 )
                 rem_turns = gate.limit - len(gate.events)

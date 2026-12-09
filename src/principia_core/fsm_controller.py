@@ -227,6 +227,7 @@ def inspect_simulation_cli_progress(
     end_time_s: float = 0.0,
     *,
     ambient_pa: float = 101325.0,
+    execution_route: str = "",
     refresh_hpc: bool = True,
 ) -> dict[str, Any]:
     """Read `simulation_cli_state/sim-*/task.json` to determine executed mesh/solver snapshot & probe paths."""
@@ -292,15 +293,21 @@ def inspect_simulation_cli_progress(
                     pass
             if pf.is_file():
                 has_rows, last_t, max_over = _probe_file_stats(pf, ambient_pa=ambient_pa)
-                time_ok = (end_time_s <= 0.0) or (last_t >= 0.90 * end_time_s)
+                time_ok = (end_time_s <= 0.0) or (last_t >= 0.98 * end_time_s)
                 signal_ok = max_over > 10.0
-                if has_rows and time_ok and signal_ok:
+                route_ok = (execution_route != "hpc_parallel") or (plan.get("location") == "hpc")
+                if has_rows and time_ok and signal_ok and route_ok:
                     solver_folder = folder
                     solver_case_dir = cand_case if cand_case.is_dir() else (folder / "case")
                     solver_rec = rec
                     probe_file = pf
                     has_mesh_ok = True
                     rejected_probe_reason = None
+                elif not route_ok:
+                    rejected_probe_reason = (
+                        "task requires execution_route='hpc_parallel' (location='hpc'); "
+                        "local short_test solver runs do NOT qualify—run decomposePar locally and submit parallel solver with location='hpc'"
+                    )
                 elif not has_rows or not signal_ok:
                     rejected_probe_reason = (
                         f"probe constant near ambient or empty (max_abs_overpressure={max_over:.2f} Pa <= 10 Pa; "
@@ -308,7 +315,7 @@ def inspect_simulation_cli_progress(
                     )
                 else:
                     rejected_probe_reason = (
-                        f"probe time coverage incomplete (t_last={last_t:.6g}s < 0.90*endTime={0.9 * end_time_s:.6g}s)"
+                        f"probe time coverage incomplete (t_last={last_t:.6g}s < 0.98*endTime={0.98 * end_time_s:.6g}s)"
                     )
 
     return {
@@ -368,11 +375,13 @@ def verify_delivery_clean_room(
                 if not cur.is_file() or _norm_text_sha256(cur.read_bytes()) != _norm_text_sha256(orig.read_bytes()):
                     errors.append(f"Locked dictionary delivery/case/{rel} differs from initial S0")
 
-    sim_prog = inspect_simulation_cli_progress(Path(sim_state_dir) if sim_state_dir else None, float(cond.get("end_time_s") or 0.0), ambient_pa=float(cond.get("ambient_pa") or 101325.0))
+    sim_prog = inspect_simulation_cli_progress(Path(sim_state_dir) if sim_state_dir else None, float(cond.get("end_time_s") or 0.0), ambient_pa=float(cond.get("ambient_pa") or 101325.0), execution_route=str(cond.get("execution_route") or ""))
     requires_exec = bool((cond.get("reference_case_hints") or {}).get("requires_solver_execution", True))
 
     probe_path: Path | None = None
     if requires_exec:
+        if str(cond.get("execution_route") or "") == "hpc_parallel" and not sim_prog.get("has_solver_ok"):
+            errors.append("Task requires completed HPC parallel solver execution (location='hpc') reaching end_time_s")
         if sim_prog.get("probe_file"):
             probe_path = Path(sim_prog["probe_file"])
             # Also check dual-track input snapshot fidelity!
@@ -518,7 +527,7 @@ def stage_clean_delivery(
     dcase.mkdir(parents=True, exist_ok=True)
 
     src_case = Path(case_source_path).resolve() if case_source_path else (ws / "case")
-    sim_prog = inspect_simulation_cli_progress(Path(sim_state_dir) if sim_state_dir else None, float(cond.get("end_time_s") or 0.0), ambient_pa=float(cond.get("ambient_pa") or 101325.0))
+    sim_prog = inspect_simulation_cli_progress(Path(sim_state_dir) if sim_state_dir else None, float(cond.get("end_time_s") or 0.0), ambient_pa=float(cond.get("ambient_pa") or 101325.0), execution_route=str(cond.get("execution_route") or ""))
 
     # 1. Stage dual-track input dictionaries (exact executed snapshot when available!)
     if requires_exec and sim_prog.get("has_solver_ok"):
@@ -664,7 +673,7 @@ def make_fsm_gateway_hook(
         cond = json.loads(cond_p.read_text(encoding="utf-8")) if cond_p.is_file() else {}
         requires_exec = bool((cond.get("reference_case_hints") or {}).get("requires_solver_execution", True))
 
-        sim_prog = inspect_simulation_cli_progress(sim_state, float(cond.get("end_time_s") or 0.0), ambient_pa=float(cond.get("ambient_pa") or 101325.0))
+        sim_prog = inspect_simulation_cli_progress(sim_state, float(cond.get("end_time_s") or 0.0), ambient_pa=float(cond.get("ambient_pa") or 101325.0), execution_route=str(cond.get("execution_route") or ""))
         cur_state = json.loads(state_fp.read_text(encoding="utf-8")) if state_fp.is_file() else {}
         verified_ok = bool(cur_state.get("verified_clean_room", False))
 
@@ -728,8 +737,9 @@ def make_fsm_gateway_hook(
             notes: list[str] = []
             if str(cond.get("execution_route") or "") == "hpc_parallel":
                 notes.append(
-                    "HPC execution discipline: use `simulation_cli` (`execute`/`status`/`logs`) ONLY; "
-                    "NEVER run local `bash mpirun`, `bash sleep` polling loops, or `pkill -f`."
+                    "HPC execution discipline: Do NOT run local `short_test=True` solver runs on `hpc_parallel` tasks; "
+                    "after `micro_smoke_probe`, run `blockMesh` -> `checkMesh` -> `setFields` -> `decomposePar` locally and submit parallel solver with `location='hpc'`. "
+                    "Use `simulation_cli` (`execute`/`status`/`logs`) ONLY; NEVER run local `bash mpirun`, `bash sleep` polling loops, or `pkill -f`."
                 )
             if sim_prog.get("rejected_probe_reason"):
                 notes.append(

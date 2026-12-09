@@ -399,36 +399,59 @@ class HPC:
         return self.core.ssh(self.cfg,command,capture_output=True,text=True,timeout=timeout).stdout
     def submit(self,t):
         plan=t["plan"]
-        self.cfg.update(tasks=plan["resources"].get("cpus",DEFAULT_CPUS),wall_minutes=math.ceil(plan["timeout_seconds"]/60),memory_mib=plan["resources"].get("memory_mib",DEFAULT_MEMORY_MIB))
+        req_mem=plan["resources"].get("memory_mib",DEFAULT_MEMORY_MIB)
+        if plan["command"]=="mpirun" and req_mem<=DEFAULT_MEMORY_MIB:
+            hpc_mem=max(req_mem,min(int(self.cfg.get("memory_mib",req_mem)),int((self.cfg.get("grant") or {}).get("max_memory_mib",req_mem))))
+        else:
+            hpc_mem=req_mem
+        self.cfg.update(tasks=plan["resources"].get("cpus",DEFAULT_CPUS),wall_minutes=math.ceil(plan["timeout_seconds"]/60),memory_mib=hpc_mem)
         run_id="c3-"+t["task_id"];spec=self.guarded_plan(self.core,self.cfg,run_id);remote=spec["remote"]
         t.update(remote=remote,result_path=remote+"/payload/case",run_id=run_id,state="staging");write(self.folder/"task.json",t)
         ledger=Path(self.cfg["grant"]["ledger_path"]);ledger.mkdir(parents=True,exist_ok=True)
+        ledger_entry=ledger/(t["task_id"]+".json")
+        intent=dict(run_id=run_id,remote=remote,plan=plan)
         with (ledger/"allowance.lock").open("a") as allowance:
             fcntl.flock(allowance,fcntl.LOCK_EX)
             used=sum(1 for _ in ledger.glob("sim-*.json"))
             if used>=self.cfg["grant"]["max_submissions"]:reject("prohibited","Submission allowance consumed by another task.")
-            intent=dict(run_id=run_id,remote=remote,plan=plan)
-            write(ledger/(t["task_id"]+".json"),intent)
+            write(ledger_entry,intent)
+        payload=self.folder/"payload";archive=self.folder/"payload.tar"
+        try:
+            shutil.copytree(plan["case_path"],payload/"case")
+            if inventory(payload/"case")[0]!=plan["input_sha256"]:reject("prohibited","Input changed while staging.")
+            script=build_hpc_run_case_script(plan,self.cfg)
+            (payload/"run_case.sh").write_text(script)
+            batch=spec["batch_script"].replace('node=$(hostname -s)','printf "%s\\n" "$record" > logs/scheduler-allocation.txt\nnode=$(hostname -s)')
+            batch=batch.replace("bash payload/run_case.sh",f"ulimit -f {hpc_ulimit_f_blocks(self.cfg)}\nbash payload/run_case.sh")
+            (self.folder/"batch.sh").write_text(batch)
+            with tarfile.open(archive,"x:gz",compresslevel=6) as tar:
+                for p in payload.rglob("*"):
+                    if p.is_file():tar.add(p,arcname="payload/"+p.relative_to(payload).as_posix(),recursive=False)
+            q=shlex.quote(remote)
+            scp_timeout=max(90,int(self.cfg.get("scp_timeout_seconds",self.cfg.get("ssh_timeout_seconds",120))))
+            batch_bytes=(self.folder/"batch.sh").read_bytes()
+            tar_bytes=archive.read_bytes()
+            expected_digest=digest(archive)
+            for attempt in range(3):
+                try:
+                    self.ssh('umask 077; test "$(id -u)" = 15505 && mkdir -p '+q+' '+q+'/logs '+q+'/tmp '+q+'/home')
+                    subprocess.run(["ssh","-F",self.cfg["ssh_config"],self.cfg["ssh_target"],f"umask 077 && cat > {q}/batch.sh"],input=batch_bytes,check=True,timeout=scp_timeout)
+                    subprocess.run(["ssh","-F",self.cfg["ssh_config"],self.cfg["ssh_target"],f"umask 077 && cat > {q}/payload.tar"],input=tar_bytes,check=True,timeout=max(180,scp_timeout))
+                    if self.ssh("cd "+q+" && sha256sum payload.tar").split()[0]!=expected_digest:raise RuntimeError("payload transfer hash mismatch")
+                    self.ssh("cd "+q+" && rm -rf payload && tar -xf payload.tar")
+                    break
+                except (subprocess.SubprocessError,OSError,RuntimeError):
+                    if attempt>=2:raise
+                    time.sleep(2*(attempt+1))
+            if (self.folder/"cancel-requested").exists():
+                ledger_entry.unlink(missing_ok=True)
+                t["state"]="cancelled";return t
             write(self.folder/"hpc-submit-intent.json",intent)
-        payload=self.folder/"payload";shutil.copytree(plan["case_path"],payload/"case")
-        if inventory(payload/"case")[0]!=plan["input_sha256"]:reject("prohibited","Input changed while staging.")
-        script=build_hpc_run_case_script(plan,self.cfg)
-        (payload/"run_case.sh").write_text(script)
-        batch=spec["batch_script"].replace('node=$(hostname -s)','printf "%s\\n" "$record" > logs/scheduler-allocation.txt\nnode=$(hostname -s)')
-        batch=batch.replace("bash payload/run_case.sh",f"ulimit -f {hpc_ulimit_f_blocks(self.cfg)}\nbash payload/run_case.sh")
-        (self.folder/"batch.sh").write_text(batch)
-        archive=self.folder/"payload.tar"
-        with tarfile.open(archive,"x") as tar:
-            for p in payload.rglob("*"):
-                if p.is_file():tar.add(p,arcname="payload/"+p.relative_to(payload).as_posix(),recursive=False)
-        q=shlex.quote(remote)
-        self.ssh('umask 077; test "$(id -u)" = 15505 && mkdir '+q+' && mkdir '+q+'/logs '+q+'/tmp '+q+'/home')
-        scp_timeout=max(90,int(self.cfg.get("scp_timeout_seconds",self.cfg.get("ssh_timeout_seconds",120))))
-        subprocess.run(["scp","-q","-F",self.cfg["ssh_config"],str(archive),str(self.folder/"batch.sh"),self.cfg["ssh_target"]+":"+remote+"/"],check=True,timeout=scp_timeout)
-        if self.ssh("cd "+q+" && sha256sum payload.tar").split()[0]!=digest(archive):raise RuntimeError("payload transfer hash mismatch")
-        self.ssh("cd "+q+" && tar -xf payload.tar")
-        if (self.folder/"cancel-requested").exists():t["state"]="cancelled";return t
-        t["state"]="submitting";write(self.folder/"task.json",t)
+            t["state"]="submitting";write(self.folder/"task.json",t)
+        except Exception:
+            if not (self.folder/"hpc-submit-intent.json").exists():
+                ledger_entry.unlink(missing_ok=True)
+            raise
         out=self.ssh(shlex.join(spec["submit_argv"]))
         (self.folder/"submit.stdout").write_text(out)
         match=re.search(r"Submitted batch job\s+(\d+)",out)

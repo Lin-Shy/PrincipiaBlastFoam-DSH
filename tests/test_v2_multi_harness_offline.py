@@ -669,3 +669,139 @@ def test_v2_1_zero_overpressure_gate_and_autofill_diagnosis(tmp_path: Path) -> N
     assert "jwl_unit_scale_error" in cats
     assert "detonation_point_outside_charge" in cats
     assert "write_interval_type_conflict" in cats
+
+
+
+def test_v2_1_hpc_route_mismatch_and_098_threshold(tmp_path: Path) -> None:
+    arm_dir = tmp_path / "arm_hpc_route"
+    ws = arm_dir / "workspace"
+    sdir = arm_dir / "simulation_cli_state"
+    (ws / "delivery").mkdir(parents=True)
+    cond_p = ws / "conditions.json"
+    cond_p.write_text(
+        json.dumps({
+            "task_id": "C3B-L3-E01",
+            "tier": "L3",
+            "target_type": "end_to_end",
+            "execution_route": "hpc_parallel",
+            "ambient_pa": 101300.0,
+            "end_time_s": 0.01,
+            "probe_coordinates_m": [[0.2, 0.0, 0.0]],
+            "must_preserve_public_files": [],
+            "reference_case_hints": {"num_probes": 1, "requires_solver_execution": True},
+        }),
+        encoding="utf-8",
+    )
+    (ws / "DELIVERY_SCHEMA.json").write_text(json.dumps({"standard_fault_categories": []}), encoding="utf-8")
+    (ws / "case/0").mkdir(parents=True)
+    (ws / "case/constant").mkdir(parents=True)
+    (ws / "case/system").mkdir(parents=True)
+    (ws / "case/0/p").write_text("FoamFile{}\n", encoding="utf-8")
+
+    # 1. Local solver run must NOT satisfy hpc_parallel!
+    sim1 = sdir / "sim-loc1"
+    (sim1 / "case/postProcessing/probes/0").mkdir(parents=True)
+    (sim1 / "case/postProcessing/probes/0/p").write_text("# Probe 0\n0.0 101300.0\n0.01 250000.0\n", encoding="utf-8")
+    (sim1 / "task.json").write_text(
+        json.dumps({"task_id": "sim-loc1", "created_unix": 1.0, "state": "completed", "exit_code": 0, "plan": {"command": "blastFoam", "location": "local", "args": []}}),
+        encoding="utf-8",
+    )
+    p1 = inspect_simulation_cli_progress(sdir, end_time_s=0.01, ambient_pa=101300.0, execution_route="hpc_parallel", refresh_hpc=False)
+    assert p1["has_solver_ok"] is False
+    assert "hpc_parallel" in (p1["rejected_probe_reason"] or "")
+
+    ver1 = verify_delivery_clean_room(ws, sim_state_dir=sdir)
+    assert ver1["ok"] is False
+    assert any("HPC parallel solver execution" in e for e in ver1["errors"])
+
+    # 2. HPC run reaching only 0.95 * endTime must NOT pass 0.98 threshold
+    sim2 = sdir / "sim-hpc1"
+    (sim2 / "case/postProcessing/probes/0").mkdir(parents=True)
+    (sim2 / "case/postProcessing/probes/0/p").write_text("# Probe 0\n0.0 101300.0\n0.0095 250000.0\n", encoding="utf-8")
+    (sim2 / "task.json").write_text(
+        json.dumps({"task_id": "sim-hpc1", "created_unix": 2.0, "state": "completed", "exit_code": 0, "plan": {"command": "mpirun", "location": "hpc", "args": ["-np", "64", "blastFoam"]}}),
+        encoding="utf-8",
+    )
+    p2 = inspect_simulation_cli_progress(sdir, end_time_s=0.01, ambient_pa=101300.0, execution_route="hpc_parallel", refresh_hpc=False)
+    assert p2["has_solver_ok"] is False
+    assert "0.98*endTime" in (p2["rejected_probe_reason"] or "")
+
+    # 3. HPC run reaching 0.01 passes!
+    sim3 = sdir / "sim-hpc2"
+    (sim3 / "case/postProcessing/probes/0").mkdir(parents=True)
+    (sim3 / "case/postProcessing/probes/0/p").write_text("# Probe 0\n0.0 101300.0\n0.005 260000.0\n0.01 101000.0\n", encoding="utf-8")
+    (sim3 / "task.json").write_text(
+        json.dumps({"task_id": "sim-hpc2", "created_unix": 3.0, "state": "completed", "exit_code": 0, "plan": {"command": "mpirun", "location": "hpc", "args": ["-np", "64", "blastFoam"]}}),
+        encoding="utf-8",
+    )
+    p3 = inspect_simulation_cli_progress(sdir, end_time_s=0.01, ambient_pa=101300.0, execution_route="hpc_parallel", refresh_hpc=False)
+    assert p3["has_solver_ok"] is True
+    assert p3["rejected_probe_reason"] is None
+
+
+def test_v2_1_hpc_submit_releases_allowance_on_upload_error(tmp_path: Path, monkeypatch) -> None:
+    import types
+    import principia_core.simulation_cli as cli
+
+    monkeypatch.setenv("SIMULATION_CLI_STATE", str(tmp_path / "state"))
+    monkeypatch.setenv("PRINCIPIA_CASE_ROOT", str(tmp_path))
+    monkeypatch.delenv("SIMULATION_CLI_HPC_CONFIG", raising=False)
+
+    case_dir = tmp_path / "case"
+    (case_dir / "system").mkdir(parents=True)
+    (case_dir / "system/blockMeshDict").write_text("blocks ( hex (0 1 2 3 4 5 6 7) (2 1 1) simpleGrading (1 1 1) );\n", encoding="utf-8")
+    (case_dir / "system/controlDict").write_text("application blastFoam;\nendTime 0.001;\n", encoding="utf-8")
+
+    ledger = tmp_path / "allowance"
+    ledger.mkdir()
+    svc = cli.SimulationCLI()
+    svc.config = {
+        "live_enabled": True,
+        "available_commands": ["blastFoam"],
+        "mpi_verified": True,
+        "mpi_launcher": "srun_pmix",
+        "memory_mib": 65536,
+        "ssh_config": str(tmp_path / "ssh_cfg"),
+        "ssh_target": "dummy",
+        "grant": {
+            "enabled": True,
+            "max_cpus": 64,
+            "max_memory_mib": 131072,
+            "max_seconds": 3600,
+            "max_submissions": 1,
+            "ledger_path": str(ledger),
+        },
+    }
+
+    fake_cluster = types.SimpleNamespace(ssh=lambda *a, **kw: None)
+    fake_bridge = types.SimpleNamespace(
+        guarded_plan=lambda core, cfg, run_id: {
+            "remote": str(tmp_path / "remote_job"),
+            "batch_script": "#!/bin/bash\nnode=$(hostname -s)\nbash payload/run_case.sh\n",
+            "submit_argv": ["sbatch", "batch.sh"],
+        }
+    )
+    monkeypatch.setitem(sys.modules, "cluster_job", fake_cluster)
+    monkeypatch.setitem(sys.modules, "linux_scheduler_bridge", fake_bridge)
+
+    folder = svc.root / ("sim-" + "c" * 24)
+    folder.mkdir()
+    hpc = cli.HPC(svc, folder)
+    monkeypatch.setattr(hpc, "ssh", lambda cmd, timeout=45: "")
+
+    def fail_upload(*args, **kwargs):
+        raise subprocess.CalledProcessError(255, "ssh")
+
+    monkeypatch.setattr(cli.subprocess, "run", fail_upload)
+    monkeypatch.setattr(cli.time, "sleep", lambda *a: None)
+
+    plan = svc.plan("mpirun", ["-np", "64", "blastFoam"], str(case_dir), {"cpus": 64}, 600, "hpc")
+    task = {"task_id": "sim-" + "c" * 24, "plan": plan, "created_unix": 0}
+    with pytest.raises(subprocess.CalledProcessError):
+        hpc.submit(task)
+
+    # Configured HPC memory_mib=65536 must be preserved (NOT overwritten with DEFAULT_MEMORY_MIB=2048)
+    assert hpc.cfg["memory_mib"] == 65536
+    # Allowance ledger entry must be released and hpc-submit-intent.json NOT left behind
+    assert list(ledger.glob("sim-*.json")) == []
+    assert not (folder / "hpc-submit-intent.json").exists()
