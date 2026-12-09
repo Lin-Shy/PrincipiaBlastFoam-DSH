@@ -23,7 +23,7 @@ def call(method, *args):
 
 def _auto_wait_seconds() -> float:
     try:
-        return max(0.0, min(50.0, float(os.environ.get("SIMULATION_CLI_AUTO_WAIT_SECONDS", "0") or "0")))
+        return max(0.0, min(240.0, float(os.environ.get("SIMULATION_CLI_AUTO_WAIT_SECONDS", "0") or "0")))
     except ValueError:
         return 0.0
 
@@ -80,7 +80,7 @@ async def status(task_id: str | None = None) -> dict:
     """Query task state/exit/location/results after reconnect. Omit ID for capabilities and software versions."""
     res = await asyncio.to_thread(call, "status", task_id)
     if task_id:
-        res = await _wait_until_settled(res, min(_auto_wait_seconds(), 40.0))
+        res = await _wait_until_settled(res, min(_auto_wait_seconds(), 180.0))
     return res
 
 

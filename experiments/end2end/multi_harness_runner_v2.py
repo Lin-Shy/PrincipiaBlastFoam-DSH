@@ -45,7 +45,12 @@ for p in (APP / "src", APP, HERE):
 from model_budget import upstream  # noqa: E402
 from multi_harness_gateway import MultiHarnessGate, serve_multi_harness_gate  # noqa: E402
 import multitier_harness as mh  # noqa: E402
-from principia_core.fsm_controller import make_fsm_gateway_hook  # noqa: E402
+from principia_core.fsm_controller import (
+    inspect_simulation_cli_progress,
+    make_fsm_gateway_hook,
+    refresh_active_hpc_tasks,
+    verify_delivery_clean_room,
+)  # noqa: E402
 from transparent_exec_auditor import ControlledHPCBridge, LocalProcessTreeAuditor  # noqa: E402
 
 CRED_FILE = Path("/home/agent/.config/chapter3-dsh/migration-20261123/.env.chapter3_dsh")
@@ -176,16 +181,16 @@ Key requirements:
 4. Verify `python delivery/postprocess.py <probe_file> /tmp/check_out.json` matches `delivery/summary.json` before finishing.
 """
 
-PRINCIPIA_V2_PROMPT = """You are executing a target-state OpenFOAM-9 / blastFoam engineering task in the current workspace.
+PRINCIPIA_V2_PROMPT = """You are executing a target-state compressible multiphase CFD engineering task in the current workspace.
 
 Read `TASK.md`, `DELIVERY_SCHEMA.json`, `conditions.json`, and `runtime/RUNTIME.md` first, then execute the 5-stage workflow:
 1. Align & Model/Diagnose:
-   - When `query_public_blastfoam_kg` is available, consult it for authoritative OpenFOAM-9 / blastFoam dictionary syntax, JWL equationOfState, and boundary condition rules.
+   - When `query_public_blastfoam_kg` is available, consult it for authoritative OpenFOAM-9 / blast-solver dictionary syntax, JWL equationOfState, and boundary condition rules.
    - If `target_type == "end_to_end"`, call `synthesize_coupled_case` (if available) to build a coupled multi-dictionary baseline from `conditions.json`, then inspect/adjust boundary conditions (e.g. closed vs open tube ends) to match `TASK.md`.
    - If `target_type == "diagnose_repair"`, call `diagnose_case_faults` FIRST on the initial `case/` to record canonical `fault_categories` and `fault_keys` matching `DELIVERY_SCHEMA.json`, then apply minimal surgical edits without modifying `must_preserve_public_files`.
    - If `execution_route == "local_archive_readout"`, do NOT run meshing or solvers; proceed straight to delivery staging!
 2. Pre-Solve Check: Call `blast_preflight_check` (plus `micro_smoke_probe` and `physics_envelope_prior` when available) to eliminate dictionary, mesh-concavity, patch, JWL, or CFL errors prior to full solving.
-3. Solve: Execute meshing, `setFields`, `decomposePar` (for HPC MPI), and `blastFoam` via `simulation_cli` (chaining `result_path`, passing `resources={"cpus": 2, "memory_mib": 2048, "short_test": True}, timeout_seconds=180` for `linux_local` solves), or follow `runtime/CLUSTER_GUIDE.md` if `simulation_cli` is not mounted.
+3. Solve: Execute meshing, `setFields`, `decomposePar` (for HPC MPI), and the target solver via `simulation_cli` (`execute`/`status`/`logs`, chaining `result_path`, passing `resources={"cpus": 2, "memory_mib": 2048, "short_test": True}, timeout_seconds=180` for `linux_local` solves), or follow `runtime/CLUSTER_GUIDE.md` if `simulation_cli` is not mounted. For `hpc_parallel` with `simulation_cli`, NEVER run local `bash` parallel MPI launches, `bash sleep` polling loops, or `pkill -f`; rely on `simulation_cli` `status(task_id=...)` (auto-wait up to 180s).
 4. Stage & Verify Clean-Room Delivery: Call `stage_clean_delivery` (passing `fault_categories` and `fault_keys` for `diagnose_repair`) and `verify_delivery_clean_room` (or manually write and verify `delivery/{case,postprocess.py,summary.json,README.md}` if staging tools are disabled).
 5. Exit Cleanly: As soon as clean-room verification passes, stop calling tools and output your concise summary.
 """
@@ -294,9 +299,9 @@ def build_dsh_patch_v2(
                     "SIMULATION_CLI_STATE": str(sim_state),
                     "SIMULATION_CLI_OPENFOAM_ENV": "/opt/OpenFOAM/env.sh",
                     "SIMULATION_CLI_HPC_CONFIG": hpc_config_path,
-                    "SIMULATION_CLI_AUTO_WAIT_SECONDS": "45",
+                    "SIMULATION_CLI_AUTO_WAIT_SECONDS": "180",
                 },
-                "toolCallTimeoutMs": 90000,
+                "toolCallTimeoutMs": 300000,
                 "failOnStartupError": True,
             },
         })
@@ -333,7 +338,7 @@ def build_dsh_patch_v2(
                     "REQUIRE_EXECUTION": "false",
                     "PRINCIPIA_TOOL_TRACE_DIR": str(arm_dir / "tool_traces"),
                 },
-                "toolCallTimeoutMs": 90000,
+                "toolCallTimeoutMs": 180000,
                 "failOnStartupError": True,
             },
         })
@@ -360,7 +365,7 @@ def build_dsh_patch_v2(
                             }
                         ],
                         "compat": {"thinkingFormat": "deepseek"},
-                        "timeoutMs": 240000,
+                        "timeoutMs": 360000,
                         "retryPolicy": {"mode": "normal", "maxRetries": 1},
                     }
                 }
@@ -1001,6 +1006,63 @@ def run_single_task_variant(
             except subprocess.TimeoutExpired:
                 timed_out = True
                 rc = 124
+
+        if engine == "dsh" and bool(vspec["fsm_gate"]) and not timed_out:
+            for cont_idx in range(1, 3):
+                if vspec["use_simulation_cli"]:
+                    refresh_active_hpc_tasks(arm_dir / "simulation_cli_state", hpc_cfg_str or None)
+                ver = verify_delivery_clean_room(
+                    ws_dir,
+                    sim_state_dir=arm_dir / "simulation_cli_state",
+                    s0_backup_dir=ws_dir / ".s0_public_case_backup",
+                )
+                if ver["ok"] or gate.closed or len(gate.events) >= gate.limit:
+                    break
+                rem_wall = wall_timeout - (time.time() - t0)
+                if rem_wall < 60:
+                    break
+                sim_prog = inspect_simulation_cli_progress(
+                    arm_dir / "simulation_cli_state",
+                    float(cond.get("end_time_s") or 0.0),
+                    ambient_pa=float(cond.get("ambient_pa") or 101325.0),
+                    refresh_hpc=False,
+                )
+                rem_turns = gate.limit - len(gate.events)
+                err_summary = "; ".join(ver.get("errors") or [])[:500]
+                if sim_prog.get("has_solver_ok"):
+                    cont_prompt = (
+                        f"[FSM CONTINUATION {cont_idx}/2 | Remaining Quota: {rem_turns} turns] "
+                        "A valid solver execution already converged and produced probes, but clean-room delivery is still unverified "
+                        f"({err_summary}). Immediately call `stage_clean_delivery` (pass `fault_categories` and `fault_keys` if `diagnose_repair`) "
+                        "and `verify_delivery_clean_room`, then stop once `ok=true`."
+                    )
+                else:
+                    rej = sim_prog.get("rejected_probe_reason") or "solver output missing or incomplete"
+                    cont_prompt = (
+                        f"[FSM CONTINUATION {cont_idx}/2 | Remaining Quota: {rem_turns} turns] "
+                        f"Clean-room delivery verification failed ({err_summary}; solver check: {rej}). "
+                        "Complete case repair and `simulation_cli` execution cleanly (never run bash sleep loops, local bash MPI launches, or pkill -f), "
+                        "then call `stage_clean_delivery` and `verify_delivery_clean_room` before stopping."
+                    )
+                cont_argv = [*exec_argv[:-1], cont_prompt]
+                with stdout_fp.open("a", encoding="utf-8") as fout, stderr_fp.open("a", encoding="utf-8") as ferr:
+                    fout.write(f"\n=== FSM_CONTINUATION_{cont_idx} ===\n")
+                    fout.flush()
+                    try:
+                        proc = subprocess.run(
+                            cont_argv,
+                            cwd=ws_dir,
+                            env=proc_env,
+                            stdout=fout,
+                            stderr=ferr,
+                            timeout=rem_wall,
+                            check=False,
+                        )
+                        rc = proc.returncode
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        rc = 124
+                        break
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
         (arm_dir / "runner_exception.txt").write_text(traceback.format_exc(), encoding="utf-8")
@@ -1022,6 +1084,9 @@ def run_single_task_variant(
     (arm_dir / "model").mkdir(parents=True, exist_ok=True)
     if (host_ledger_dir / "ledger.json").is_file():
         shutil.copy2(host_ledger_dir / "ledger.json", arm_dir / "model/ledger.json")
+
+    if vspec["use_simulation_cli"]:
+        refresh_active_hpc_tasks(arm_dir / "simulation_cli_state", hpc_cfg_str or None)
 
     receipt = assemble_v2_operator_receipt(
         arm_dir=arm_dir,
@@ -1094,7 +1159,7 @@ def main() -> None:
         tasks = [t for t in tasks if t["tier"] in wt]
 
     base_url, model_id, api_key = load_credentials()
-    forward_fn = upstream(base_url, api_key, timeout=240)
+    forward_fn = upstream(base_url, api_key, timeout=110)
 
     work_items = [(t, v) for t in tasks for v in args.variants]
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.max_workers)) as pool:

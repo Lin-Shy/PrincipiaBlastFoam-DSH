@@ -131,10 +131,109 @@ def _norm_text_sha256(raw: bytes) -> str:
     return hashlib.sha256(txt.encode("utf-8")).hexdigest()
 
 
-def inspect_simulation_cli_progress(sim_state_dir: Path | None, end_time_s: float = 0.0) -> dict[str, Any]:
+def _probe_file_stats(probe_path: Path, ambient_pa: float = 101325.0) -> tuple[bool, float, float]:
+    """Return `(has_rows, last_time_s, max_abs_overpressure_pa)` from an OpenFOAM pressure probe file."""
+    last_t = 0.0
+    has_rows = False
+    max_over = 0.0
+    for line in probe_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        if len(parts) < 2:
+            continue
+        try:
+            vals = [float(x) for x in parts]
+        except ValueError:
+            continue
+        if any(not math.isfinite(v) for v in vals):
+            continue
+        has_rows = True
+        last_t = vals[0]
+        for pv in vals[1:]:
+            max_over = max(max_over, abs(pv - ambient_pa))
+    return has_rows, last_t, max_over
+
+
+def refresh_active_hpc_tasks(
+    sim_state_dir: str | Path | None,
+    hpc_config_path: str | Path | None = None,
+    *,
+    timeout_s: int = 45,
+) -> list[str]:
+    """Refresh non-terminal HPC `simulation_cli` tasks via isolated subprocess calls without mutating `os.environ`."""
+    if sim_state_dir is None:
+        return []
+    sdir = Path(sim_state_dir)
+    if not sdir.is_dir():
+        return []
+    ssh_cfg = Path("/home/agent/.ssh/chapter3-supercomputer/config")
+    if not ssh_cfg.is_file():
+        return []
+
+    active_ids: list[str] = []
+    for tj in sorted(sdir.glob("sim-*/task.json")):
+        try:
+            rec = json.loads(tj.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        plan = rec.get("plan") or {}
+        if (
+            rec.get("state") in {"submitted", "running", "queued", "pending"}
+            and plan.get("location") == "hpc"
+            and rec.get("job_id")
+        ):
+            tid = str(rec.get("task_id") or tj.parent.name)
+            active_ids.append(tid)
+    if not active_ids:
+        return []
+
+    hpc_cfg = Path(hpc_config_path) if hpc_config_path else (sdir.parent / "hpc-config.json")
+    env = os.environ.copy()
+    env["SIMULATION_CLI_STATE"] = str(sdir)
+    if hpc_cfg.is_file():
+        env["SIMULATION_CLI_HPC_CONFIG"] = str(hpc_cfg)
+    src_dir = str(Path(__file__).resolve().parents[1])
+    prev_py = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_dir}:{prev_py}" if prev_py else src_dir
+
+    py_snippet = (
+        "import sys\n"
+        "from principia_core.simulation_cli import SimulationCLI\n"
+        "cli = SimulationCLI()\n"
+        "for tid in sys.argv[1:]:\n"
+        "    try:\n"
+        "        cli.status(tid)\n"
+        "    except Exception:\n"
+        "        pass\n"
+    )
+    try:
+        subprocess.run(
+            [sys.executable, "-c", py_snippet, *active_ids],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except Exception:
+        pass
+    return active_ids
+
+
+def inspect_simulation_cli_progress(
+    sim_state_dir: Path | None,
+    end_time_s: float = 0.0,
+    *,
+    ambient_pa: float = 101325.0,
+    refresh_hpc: bool = True,
+) -> dict[str, Any]:
     """Read `simulation_cli_state/sim-*/task.json` to determine executed mesh/solver snapshot & probe paths."""
     if sim_state_dir is None or not sim_state_dir.is_dir():
-        return {"has_mesh_ok": False, "has_solver_ok": False, "task_ids": []}
+        return {"has_mesh_ok": False, "has_solver_ok": False, "task_ids": [], "rejected_probe_reason": None}
+    if refresh_hpc:
+        refresh_active_hpc_tasks(sim_state_dir)
 
     records: list[tuple[float, Path, dict[str, Any]]] = []
     for tj in sim_state_dir.glob("sim-*/task.json"):
@@ -153,6 +252,7 @@ def inspect_simulation_cli_progress(sim_state_dir: Path | None, end_time_s: floa
     solver_rec: dict[str, Any] | None = None
     probe_file: Path | None = None
     task_ids: list[str] = []
+    rejected_probe_reason: str | None = None
 
     ssh_cfg = Path("/home/agent/.ssh/chapter3-supercomputer/config")
 
@@ -191,11 +291,25 @@ def inspect_simulation_cli_progress(sim_state_dir: Path | None, end_time_s: floa
                 except Exception:
                     pass
             if pf.is_file():
-                solver_folder = folder
-                solver_case_dir = cand_case if cand_case.is_dir() else (folder / "case")
-                solver_rec = rec
-                probe_file = pf
-                has_mesh_ok = True
+                has_rows, last_t, max_over = _probe_file_stats(pf, ambient_pa=ambient_pa)
+                time_ok = (end_time_s <= 0.0) or (last_t >= 0.90 * end_time_s)
+                signal_ok = max_over > 10.0
+                if has_rows and time_ok and signal_ok:
+                    solver_folder = folder
+                    solver_case_dir = cand_case if cand_case.is_dir() else (folder / "case")
+                    solver_rec = rec
+                    probe_file = pf
+                    has_mesh_ok = True
+                    rejected_probe_reason = None
+                elif not has_rows or not signal_ok:
+                    rejected_probe_reason = (
+                        f"probe constant near ambient or empty (max_abs_overpressure={max_over:.2f} Pa <= 10 Pa; "
+                        "verify 0/p, setFields, and detonation/EOS)"
+                    )
+                else:
+                    rejected_probe_reason = (
+                        f"probe time coverage incomplete (t_last={last_t:.6g}s < 0.90*endTime={0.9 * end_time_s:.6g}s)"
+                    )
 
     return {
         "has_mesh_ok": has_mesh_ok,
@@ -207,6 +321,7 @@ def inspect_simulation_cli_progress(sim_state_dir: Path | None, end_time_s: floa
         "solver_task_id": solver_rec.get("task_id") if solver_rec else None,
         "probe_file": str(probe_file) if probe_file else None,
         "task_ids": task_ids,
+        "rejected_probe_reason": rejected_probe_reason,
     }
 
 
@@ -253,7 +368,7 @@ def verify_delivery_clean_room(
                 if not cur.is_file() or _norm_text_sha256(cur.read_bytes()) != _norm_text_sha256(orig.read_bytes()):
                     errors.append(f"Locked dictionary delivery/case/{rel} differs from initial S0")
 
-    sim_prog = inspect_simulation_cli_progress(Path(sim_state_dir) if sim_state_dir else None, float(cond.get("end_time_s") or 0.0))
+    sim_prog = inspect_simulation_cli_progress(Path(sim_state_dir) if sim_state_dir else None, float(cond.get("end_time_s") or 0.0), ambient_pa=float(cond.get("ambient_pa") or 101325.0))
     requires_exec = bool((cond.get("reference_case_hints") or {}).get("requires_solver_execution", True))
 
     probe_path: Path | None = None
@@ -403,7 +518,7 @@ def stage_clean_delivery(
     dcase.mkdir(parents=True, exist_ok=True)
 
     src_case = Path(case_source_path).resolve() if case_source_path else (ws / "case")
-    sim_prog = inspect_simulation_cli_progress(Path(sim_state_dir) if sim_state_dir else None, float(cond.get("end_time_s") or 0.0))
+    sim_prog = inspect_simulation_cli_progress(Path(sim_state_dir) if sim_state_dir else None, float(cond.get("end_time_s") or 0.0), ambient_pa=float(cond.get("ambient_pa") or 101325.0))
 
     # 1. Stage dual-track input dictionaries (exact executed snapshot when available!)
     if requires_exec and sim_prog.get("has_solver_ok"):
@@ -465,6 +580,7 @@ def stage_clean_delivery(
         cats_out = list(fault_categories or [])
         keys_out = list(fault_keys or [])
         sch_p = ws / "DELIVERY_SCHEMA.json"
+        by_cat: dict[str, list[str]] = {}
         if sch_p.is_file():
             try:
                 sch = json.loads(sch_p.read_text(encoding="utf-8"))
@@ -473,12 +589,31 @@ def stage_clean_delivery(
                     for r in (sch.get("standard_fault_categories") or [])
                     if isinstance(r, dict) and "category" in r
                 }
-                for c in cats_out:
-                    for ck in by_cat.get(c, []):
-                        if ck not in keys_out:
-                            keys_out.append(ck)
             except Exception:
-                pass
+                by_cat = {}
+        if not cats_out or not keys_out:
+            diag_src = s0_bak if s0_bak.is_dir() else src_case
+            if diag_src.is_dir():
+                try:
+                    from principia_core.coupled_synthesis import diagnose_case_faults
+
+                    auto_diag = diagnose_case_faults(
+                        diag_src,
+                        conditions_path=cond_p if cond_p.is_file() else None,
+                    )
+                    auto_cats = list(auto_diag.get("fault_categories") or [])
+                    if by_cat:
+                        auto_cats = [c for c in auto_cats if c in by_cat]
+                    if not cats_out:
+                        cats_out = auto_cats
+                    if not keys_out:
+                        keys_out = list(auto_diag.get("fault_keys") or [])
+                except Exception:
+                    pass
+        for c in cats_out:
+            for ck in by_cat.get(c, []):
+                if ck not in keys_out:
+                    keys_out.append(ck)
         summary_obj["diagnosis"] = {
             "fault_categories": cats_out,
             "fault_keys": keys_out,
@@ -529,7 +664,7 @@ def make_fsm_gateway_hook(
         cond = json.loads(cond_p.read_text(encoding="utf-8")) if cond_p.is_file() else {}
         requires_exec = bool((cond.get("reference_case_hints") or {}).get("requires_solver_execution", True))
 
-        sim_prog = inspect_simulation_cli_progress(sim_state, float(cond.get("end_time_s") or 0.0))
+        sim_prog = inspect_simulation_cli_progress(sim_state, float(cond.get("end_time_s") or 0.0), ambient_pa=float(cond.get("ambient_pa") or 101325.0))
         cur_state = json.loads(state_fp.read_text(encoding="utf-8")) if state_fp.is_file() else {}
         verified_ok = bool(cur_state.get("verified_clean_room", False))
 
@@ -589,6 +724,20 @@ def make_fsm_gateway_hook(
                 "Call `mcp__principia_domain__stage_clean_delivery` and `mcp__principia_domain__verify_delivery_clean_room` "
                 "now to finalize `delivery/` cleanly without redundant shell loops."
             )
+        elif phase in ("S1_S2_MODEL_PREFLIGHT_SMOKE", "S3_SOLVE"):
+            notes: list[str] = []
+            if str(cond.get("execution_route") or "") == "hpc_parallel":
+                notes.append(
+                    "HPC execution discipline: use `simulation_cli` (`execute`/`status`/`logs`) ONLY; "
+                    "NEVER run local `bash mpirun`, `bash sleep` polling loops, or `pkill -f`."
+                )
+            if sim_prog.get("rejected_probe_reason"):
+                notes.append(
+                    f"Previous probe check did not advance to sealing ({sim_prog['rejected_probe_reason']}). "
+                    "Resolve initialization/physics or full-duration solve before staging `delivery/`."
+                )
+            if notes:
+                banner = f"[FSM CONTROLLER — PHASE: {phase} | Remaining Quota: {remaining} turns] " + " ".join(notes)
 
         if banner:
             msgs = list(out_body.get("messages") or [])

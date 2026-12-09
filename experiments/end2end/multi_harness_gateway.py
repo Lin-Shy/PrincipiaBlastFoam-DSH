@@ -12,6 +12,7 @@ deterministic Finite-State Machine (`fsm_hook`) for `PrincipiaBlastFoam v2`.
 """
 from __future__ import annotations
 
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -338,6 +339,58 @@ def anthropic_json_to_sse(msg_obj: dict[str, Any]) -> bytes:
     return "".join(events).encode("utf-8")
 
 
+def parsed_openai_to_sse(parsed: dict[str, Any], model_id: str) -> bytes:
+    """Re-encode reconstructed OpenAI response as clean, normalized OpenAI SSE chunks."""
+    resp_id = str(parsed.get("id") or f"chatcmpl-{uuid.uuid4().hex[:16]}")
+    model_name = str(model_id or parsed.get("model") or "")
+    delta: dict[str, Any] = {"role": "assistant"}
+    if parsed.get("reasoning_content"):
+        delta["reasoning_content"] = str(parsed["reasoning_content"])
+    if parsed.get("content"):
+        delta["content"] = str(parsed["content"])
+    tcs_out: list[dict[str, Any]] = []
+    for idx, tc in enumerate(parsed.get("tool_calls") or []):
+        fn = tc.get("function") or {}
+        tcs_out.append({
+            "index": idx,
+            "id": str(tc.get("id") or f"call_{uuid.uuid4().hex[:12]}"),
+            "type": "function",
+            "function": {
+                "name": str(fn.get("name") or ""),
+                "arguments": str(fn.get("arguments") or "{}"),
+            },
+        })
+    if tcs_out:
+        delta["tool_calls"] = tcs_out
+
+    c1 = {
+        "id": resp_id,
+        "object": "chat.completion.chunk",
+        "model": model_name,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+    }
+    finish_reason = "tool_calls" if tcs_out else str(parsed.get("finish_reason") or "stop")
+    c2 = {
+        "id": resp_id,
+        "object": "chat.completion.chunk",
+        "model": model_name,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+    }
+    c3 = {
+        "id": resp_id,
+        "object": "chat.completion.chunk",
+        "model": model_name,
+        "choices": [],
+        "usage": parsed.get("usage") or {},
+    }
+    return (
+        f"data: {json.dumps(c1, ensure_ascii=False)}\n\n"
+        f"data: {json.dumps(c2, ensure_ascii=False)}\n\n"
+        f"data: {json.dumps(c3, ensure_ascii=False)}\n\n"
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+
+
 def parsed_openai_to_json(parsed: dict[str, Any], model_id: str) -> bytes:
     """Encode reconstructed OpenAI response as non-streaming `chat.completion` JSON."""
     msg: dict[str, Any] = {"role": "assistant", "content": parsed.get("content") or ""}
@@ -372,6 +425,7 @@ class MultiHarnessGate:
         thinking_enabled: bool = True,
         temperature: float | None = 0.0,
         fsm_hook: Callable[[dict[str, Any], int, int], dict[str, Any]] | None = None,
+        retry_backoff_s: float = 1.5,
     ) -> None:
         if type(max_requests) is not int or max_requests < 1 or type(max_output_tokens) is not int or max_output_tokens < 1:
             raise ValueError("Positive integer limits required")
@@ -384,6 +438,7 @@ class MultiHarnessGate:
         self.thinking_enabled = bool(thinking_enabled)
         self.temperature = temperature
         self.fsm_hook = fsm_hook
+        self.retry_backoff_s = float(retry_backoff_s)
         self.lock = threading.Lock()
         self.events: list[dict[str, Any]] = []
         self.closed = False
@@ -457,12 +512,35 @@ class MultiHarnessGate:
             (self.root / f"request-{req_idx:04d}.json").write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
 
             try:
-                raw = self.forward(body)
-                (self.root / f"response-{req_idx:04d}.bin").write_bytes(raw)
-                parsed = _parse_sse_openai_stream(raw)
-                norm_u = _normalize_usage(parsed.get("usage"))
-                if norm_u is None:
-                    raise ValueError("provider usage missing or invalid")
+                last_exc: Exception | None = None
+                raw = b""
+                parsed: dict[str, Any] = {}
+                norm_u: dict[str, int] | None = None
+                for attempt in range(3):
+                    try:
+                        raw = self.forward(body)
+                        (self.root / f"response-{req_idx:04d}.bin").write_bytes(raw)
+                        parsed = _parse_sse_openai_stream(raw)
+                        norm_u = _normalize_usage(parsed.get("usage"))
+                        if norm_u is None:
+                            raise ValueError("provider usage missing or invalid")
+                        break
+                    except (
+                        TimeoutError,
+                        urllib.error.URLError,
+                        ConnectionError,
+                        http.client.IncompleteRead,
+                        OSError,
+                        ValueError,
+                    ) as exc:
+                        if isinstance(exc, urllib.error.HTTPError) and exc.code in {400, 401, 403, 404, 422}:
+                            raise
+                        last_exc = exc
+                        if attempt < 2 and self.retry_backoff_s > 0:
+                            time.sleep(self.retry_backoff_s * (attempt + 1))
+                else:
+                    assert last_exc is not None
+                    raise last_exc
                 parsed["usage"] = norm_u
                 if parsed.get("reasoning_content") and parsed.get("tool_calls"):
                     for tc in parsed["tool_calls"]:
@@ -616,7 +694,7 @@ def serve_multi_harness_gate(gate: MultiHarnessGate) -> ThreadingHTTPServer:
                     return
 
                 if want_stream:
-                    self._send_bytes(200, "text/event-stream", raw_sse)
+                    self._send_bytes(200, "text/event-stream", parsed_openai_to_sse(parsed, gate.model))
                 else:
                     self._send_bytes(200, "application/json", parsed_openai_to_json(parsed, gate.model))
                 return

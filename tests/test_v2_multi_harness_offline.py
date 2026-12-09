@@ -33,11 +33,11 @@ for p in (APP / "src", APP, END2END):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from multi_harness_gateway import MultiHarnessGate, serve_multi_harness_gate  # noqa: E402
-from multi_harness_runner_v2 import VARIANT_SPECS, build_dsh_patch_v2  # noqa: E402
+from multi_harness_gateway import MultiHarnessGate, _parse_sse_openai_stream, parsed_openai_to_sse, serve_multi_harness_gate  # noqa: E402
+from multi_harness_runner_v2 import PRINCIPIA_V2_PROMPT, VARIANT_SPECS, build_dsh_patch_v2  # noqa: E402
 from principia_core.ch2_public_kg import query_public_blastfoam_kg  # noqa: E402
 from principia_core.coupled_synthesis import diagnose_case_faults, synthesize_coupled_case  # noqa: E402
-from principia_core.fsm_controller import make_fsm_gateway_hook, stage_clean_delivery, verify_delivery_clean_room  # noqa: E402
+from principia_core.fsm_controller import inspect_simulation_cli_progress, make_fsm_gateway_hook, stage_clean_delivery, verify_delivery_clean_room  # noqa: E402
 from principia_core.smoke_and_prior import evaluate_physics_envelope_prior, run_micro_smoke_probe  # noqa: E402
 from transparent_exec_auditor import ControlledHPCBridge, LocalProcessTreeAuditor, check_login_node_command_safety  # noqa: E402
 
@@ -464,3 +464,208 @@ def test_real_claude_opencode_and_dsh_clis_against_mock_gateway(tmp_path: Path) 
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+
+def test_gateway_sse_normalization_and_transient_retry(tmp_path: Path) -> None:
+    import http.client
+    import io
+
+    # 1. Verify SSE tool_calls finish_reason normalization & round-trip
+    chunk1 = {
+        "id": "chatcmpl-x1",
+        "model": "deepseek-v4.1-flash",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "role": "assistant",
+                "reasoning_content": "Check",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": json.dumps({"command": "ls"})},
+                }],
+            },
+            "finish_reason": "stop",
+        }],
+    }
+    chunk2 = {"id": "chatcmpl-x1", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+    raw_bad_fr = f"data: {json.dumps(chunk1)}\n\ndata: {json.dumps(chunk2)}\n\ndata: [DONE]\n\n".encode("utf-8")
+    parsed_bad = _parse_sse_openai_stream(raw_bad_fr)
+    assert parsed_bad["finish_reason"] == "tool_calls"
+    norm_sse = parsed_openai_to_sse(parsed_bad, "deepseek-v4.1-flash")
+    roundtrip = _parse_sse_openai_stream(norm_sse)
+    assert roundtrip["finish_reason"] == "tool_calls"
+    assert roundtrip["tool_calls"][0]["function"]["name"] == "bash"
+
+    # 2. Verify transient TimeoutError + IncompleteRead retry within 1 quota slot
+    attempts = {"n": 0}
+
+    def flaky_forward(body: dict) -> bytes:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise TimeoutError("simulated upstream read timeout")
+        if attempts["n"] == 2:
+            raise http.client.IncompleteRead(b"partial")
+        return raw_bad_fr
+
+    gate = MultiHarnessGate(
+        root=tmp_path / "retry_ledger",
+        model="deepseek-v4.1-flash",
+        max_requests=2,
+        max_output_tokens=4096,
+        forward=flaky_forward,
+        thinking_enabled=True,
+        retry_backoff_s=0.0,
+    )
+    srv = serve_multi_harness_gate(gate)
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.server_port}/v1/chat/completions",
+            data=json.dumps({"model": "deepseek-v4.1-flash", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode(),
+            headers={"Authorization": f"Bearer {gate.token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            out_sse = resp.read()
+        assert attempts["n"] == 3
+        assert len(gate.events) == 1
+        assert gate.events[0]["state"] == "settled"
+        assert _parse_sse_openai_stream(out_sse)["finish_reason"] == "tool_calls"
+
+        # 3. HTTP 400 client error must NOT retry
+        err_attempts = {"n": 0}
+
+        def bad_req_forward(body: dict) -> bytes:
+            err_attempts["n"] += 1
+            raise urllib.error.HTTPError(
+                "http://upstream/chat/completions",
+                400,
+                "Bad Request",
+                hdrs={},
+                fp=io.BytesIO(b"bad"),
+            )
+
+        gate.forward = bad_req_forward
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req, timeout=10)
+        assert exc.value.code == 400
+        assert err_attempts["n"] == 1
+        assert len(gate.events) == 2
+        assert gate.events[1]["state"] == "unknown"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_v2_1_zero_overpressure_gate_and_autofill_diagnosis(tmp_path: Path) -> None:
+    assert "blastFoam" not in PRINCIPIA_V2_PROMPT
+    assert "mpirun" not in PRINCIPIA_V2_PROMPT
+
+    arm_dir = tmp_path / "arm_d03"
+    ws = arm_dir / "workspace"
+    sdir = arm_dir / "simulation_cli_state"
+    (ws / "delivery").mkdir(parents=True)
+    cond_p = ws / "conditions.json"
+    cond_p.write_text(
+        json.dumps({
+            "task_id": "C3B-L3-D03",
+            "tier": "L3",
+            "target_type": "diagnose_repair",
+            "execution_route": "hpc_parallel",
+            "ambient_pa": 101325.0,
+            "end_time_s": 0.01,
+            "probe_coordinates_m": [[0.25, 0.0, 0.3], [0.5, 0.0, 0.3]],
+            "must_preserve_public_files": [],
+            "reference_case_hints": {"num_probes": 2, "requires_solver_execution": True},
+            "physical_specification_summary": {
+                "geometry_type": "axisymmetric_wedge_5deg",
+                "wedge_radius_m": 1.1,
+                "wedge_height_z_m": 1.1,
+                "mesh_block_divisions": ["55 1 55"],
+                "has_jwl_explosive": True,
+                "A": "609770000.0",
+                "B": "12950000.0",
+                "setFields_centre": "(0.0 0.0 0.3)",
+                "setFields_radius": "0.05",
+                "detonation_points_m": [[3.5, 0.0, 3.5]],
+            },
+        }),
+        encoding="utf-8",
+    )
+    (ws / "DELIVERY_SCHEMA.json").write_text(
+        json.dumps({
+            "standard_fault_categories": [
+                {"category": "jwl_unit_scale_error", "canonical_evidence_keys": ["constant/phaseProperties:c4.equationOfState.A"]},
+                {"category": "detonation_point_outside_charge", "canonical_evidence_keys": ["constant/phaseProperties:detonationPoints"]},
+                {"category": "write_interval_type_conflict", "canonical_evidence_keys": ["system/controlDict:functions.probes.writeInterval"]},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    synthesize_coupled_case(ws / "case", conditions_path=cond_p)
+    ctrl = (ws / "case/system/controlDict").read_text(encoding="utf-8").replace("writeInterval   1;", "writeInterval   0.002;")
+    (ws / "case/system/controlDict").write_text(ctrl, encoding="utf-8")
+    shutil.copytree(ws / "case", ws / ".s0_public_case_backup")
+
+    # Solver run 1: constant ambient pressure 101325 -> MUST keep has_solver_ok=False and NOT mask execute!
+    sim1 = sdir / "sim-001"
+    (sim1 / "case/postProcessing/probes/0").mkdir(parents=True)
+    for sub in ("0", "constant", "system"):
+        shutil.copytree(ws / "case" / sub, sim1 / "case" / sub, dirs_exist_ok=True)
+    (sim1 / "case/postProcessing/probes/0/p").write_text(
+        "# Probe 0\n# Probe 1\n0.0 101325.0 101325.0\n0.01 101325.0 101325.0\n",
+        encoding="utf-8",
+    )
+    (sim1 / "task.json").write_text(
+        json.dumps({"task_id": "sim-001", "created_unix": 1.0, "state": "completed", "exit_code": 0, "plan": {"command": "blastFoam", "location": "hpc", "args": []}}),
+        encoding="utf-8",
+    )
+
+    prog1 = inspect_simulation_cli_progress(sdir, end_time_s=0.01, ambient_pa=101325.0, refresh_hpc=False)
+    assert prog1["has_solver_ok"] is False
+    assert prog1["rejected_probe_reason"] is not None
+
+    hook = make_fsm_gateway_hook(arm_dir, reserve_turns=8, enabled=True)
+    body1 = hook(
+        {"messages": [{"role": "user", "content": "solve"}], "tools": [{"type": "function", "function": {"name": "mcp__simulation_cli__execute"}}]},
+        req_idx=5,
+        max_requests=80,
+    )
+    assert any("simulation_cli__execute" in t["function"]["name"] for t in body1["tools"])
+    assert "HPC execution discipline" in body1["messages"][0]["content"]
+
+    # Solver run 2: incomplete time coverage (0.002 < 0.9*0.01) -> also rejected!
+    sim2 = sdir / "sim-002"
+    (sim2 / "case/postProcessing/probes/0").mkdir(parents=True)
+    (sim2 / "case/postProcessing/probes/0/p").write_text(
+        "# Probe 0\n# Probe 1\n0.0 101325.0 101325.0\n0.002 250000.0 180000.0\n",
+        encoding="utf-8",
+    )
+    (sim2 / "task.json").write_text(
+        json.dumps({"task_id": "sim-002", "created_unix": 2.0, "state": "completed", "exit_code": 0, "plan": {"command": "blastFoam", "location": "hpc", "args": []}}),
+        encoding="utf-8",
+    )
+    prog2 = inspect_simulation_cli_progress(sdir, end_time_s=0.01, ambient_pa=101325.0, refresh_hpc=False)
+    assert prog2["has_solver_ok"] is False
+
+    # Solver run 3: full duration & real shock peak -> accepted! Stage delivery WITHOUT explicit fault args -> auto-filled!
+    sim3 = sdir / "sim-003"
+    (sim3 / "case/postProcessing/probes/0").mkdir(parents=True)
+    for sub in ("0", "constant", "system"):
+        shutil.copytree(ws / "case" / sub, sim3 / "case" / sub, dirs_exist_ok=True)
+    (sim3 / "case/postProcessing/probes/0/p").write_text(
+        "# Probe 0\n# Probe 1\n0.0 101325.0 101325.0\n0.005 320000.0 190000.0\n0.01 101000.0 100500.0\n",
+        encoding="utf-8",
+    )
+    (sim3 / "task.json").write_text(
+        json.dumps({"task_id": "sim-003", "created_unix": 3.0, "state": "completed", "exit_code": 0, "plan": {"command": "blastFoam", "location": "hpc", "args": []}}),
+        encoding="utf-8",
+    )
+    staged = stage_clean_delivery(ws, sim_state_dir=sdir)
+    assert staged["verification"]["ok"] is True
+    rep_sum = json.loads((ws / "delivery/summary.json").read_text(encoding="utf-8"))
+    cats = set(rep_sum["diagnosis"]["fault_categories"])
+    assert "jwl_unit_scale_error" in cats
+    assert "detonation_point_outside_charge" in cats
+    assert "write_interval_type_conflict" in cats
