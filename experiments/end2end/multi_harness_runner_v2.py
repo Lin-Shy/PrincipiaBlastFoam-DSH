@@ -224,17 +224,21 @@ _PARTITION_LOCK = threading.Lock()
 _PARTITION_CACHE: dict[str, Any] = {"ts": 0.0, "partition": None}
 
 
-def select_best_hpc_partition(ssh_cfg: str, default_partition: str = "deimos") -> str:
-    """Pick idle-capacity Slurm partition (`phobos` vs `deimos`) with a 300s cache."""
+def select_best_hpc_partition(ssh_cfg: str, default_partition: str = "deimos", wall_minutes: int = 30) -> str:
+    """Pick idle-capacity Slurm partition (`debug` if <=30m and idle, else `phobos` vs `deimos`) with a 300s cache."""
     now = time.monotonic()
     with _PARTITION_LOCK:
-        if _PARTITION_CACHE["partition"] and (now - float(_PARTITION_CACHE["ts"])) < 300.0:
+        if (
+            _PARTITION_CACHE["partition"]
+            and (now - float(_PARTITION_CACHE["ts"])) < 300.0
+            and (_PARTITION_CACHE.get("wall_minutes", 30) <= 30) == (wall_minutes <= 30)
+        ):
             return str(_PARTITION_CACHE["partition"])
     chosen = default_partition
     if ssh_cfg and Path(ssh_cfg).is_file():
         try:
             sp = subprocess.run(
-                ["/usr/bin/ssh", "-F", ssh_cfg, "starlight-c", 'sinfo -h -p phobos,deimos -o "%P|%t|%D"'],
+                ["/usr/bin/ssh", "-F", ssh_cfg, "starlight-c", 'sinfo -h -p debug,phobos,deimos -o "%P|%t|%D"'],
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -253,7 +257,9 @@ def select_best_hpc_partition(ssh_cfg: str, default_partition: str = "deimos") -
                     continue
                 if state == "idle":
                     idle[pname] = idle.get(pname, 0) + cnt
-            if idle.get("phobos", 0) > idle.get("deimos", 0):
+            if wall_minutes <= 30 and idle.get("debug", 0) > 0:
+                chosen = "debug"
+            elif idle.get("phobos", 0) > idle.get("deimos", 0):
                 chosen = "phobos"
             elif idle.get("deimos", 0) > 0:
                 chosen = "deimos"
@@ -262,12 +268,18 @@ def select_best_hpc_partition(ssh_cfg: str, default_partition: str = "deimos") -
     with _PARTITION_LOCK:
         _PARTITION_CACHE["ts"] = time.monotonic()
         _PARTITION_CACHE["partition"] = chosen
+        _PARTITION_CACHE["wall_minutes"] = wall_minutes
     return chosen
 
 
 def build_hpc_config(tier: str, task_id: str, hpc_jobs_max: int, ledger_dir: Path) -> dict[str, Any]:
     cfg = json.loads(HPC_TEMPLATE.read_text(encoding="utf-8"))
-    cfg["partition"] = select_best_hpc_partition(str(cfg.get("ssh_config") or ""), str(cfg.get("partition") or "deimos"))
+    wall_m = 30 if tier == "L3" else 20
+    cfg["partition"] = select_best_hpc_partition(
+        str(cfg.get("ssh_config") or ""),
+        str(cfg.get("partition") or "deimos"),
+        wall_minutes=wall_m,
+    )
     cfg["mpi_launcher"] = "srun_pmix"
     cfg["mpi_verified"] = True
     cfg.setdefault("runtime_environment", {})["MPI_BUFFER_SIZE"] = "20000000"
