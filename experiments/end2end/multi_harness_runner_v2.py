@@ -225,7 +225,9 @@ _PARTITION_CACHE: dict[str, Any] = {"ts": 0.0, "partition": None}
 
 
 def select_best_hpc_partition(ssh_cfg: str, default_partition: str = "deimos", wall_minutes: int = 30) -> str:
-    """Pick idle-capacity Slurm partition (`debug` if <=30m and idle, else `phobos` vs `deimos`) with a 300s cache."""
+    """Always route <=30m jobs to `debug` (fast turnaround, zero SSH race fallback); check phobos/deimos only for >30m."""
+    if wall_minutes <= 30:
+        return "debug"
     now = time.monotonic()
     with _PARTITION_LOCK:
         if (
