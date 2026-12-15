@@ -529,6 +529,9 @@ def test_gateway_sse_normalization_and_transient_retry(tmp_path: Path) -> None:
         with urllib.request.urlopen(req, timeout=10) as resp:
             out_sse = resp.read()
         assert attempts["n"] == 3
+        recorded = json.loads((gate.root / "ledger.json").read_text())["events"][0]
+        assert [step["state"] for step in recorded["attempts"]] == ["unknown", "unknown", "settled"]
+        assert recorded["usage"]["total_tokens"] == 15
         assert len(gate.events) == 1
         assert gate.events[0]["state"] == "settled"
         assert _parse_sse_openai_stream(out_sse)["finish_reason"] == "tool_calls"
@@ -551,6 +554,8 @@ def test_gateway_sse_normalization_and_transient_retry(tmp_path: Path) -> None:
             urllib.request.urlopen(req, timeout=10)
         assert exc.value.code == 400
         assert err_attempts["n"] == 1
+        assert len(gate.events[-1]["attempts"]) == 1
+        assert gate.events[-1]["attempts"][0]["error_type"] == "HTTPError"
         assert len(gate.events) == 2
         assert gate.events[1]["state"] == "unknown"
     finally:
@@ -805,3 +810,48 @@ def test_v2_1_hpc_submit_releases_allowance_on_upload_error(tmp_path: Path, monk
     # Allowance ledger entry must be released and hpc-submit-intent.json NOT left behind
     assert list(ledger.glob("sim-*.json")) == []
     assert not (folder / "hpc-submit-intent.json").exists()
+
+
+@pytest.mark.parametrize("existing", ["tasks", "ledgers", "hpc_ledgers", "zip", "receipt", "complete"])
+def test_runner_preserves_existing_evidence(tmp_path, monkeypatch, existing):
+    import multi_harness_runner_v2 as runner
+
+    batch = tmp_path / "batch"
+    sealed = batch / "sealed"
+    sealed.mkdir(parents=True)
+    task = {"id": "example", "tier": "L1", "model_requests_max": 50}
+    stem = "example_raw_dsh"
+    archive = sealed / (stem + "_sealed.zip")
+    receipt = sealed / (stem + "_operator_receipt.json")
+    if existing in {"tasks", "ledgers", "hpc_ledgers"}:
+        name = ("batch_" if existing == "tasks" else "") + stem
+        entry = batch / existing / name / "existing.txt"
+        entry.parent.mkdir(parents=True)
+    else:
+        entry = archive if existing == "zip" else receipt
+    entry.write_text("original")
+    if existing == "complete":
+        archive.write_bytes(b"original")
+    monkeypatch.setattr(runner, "has_eval_runner_isolation", lambda: False)
+    monkeypatch.setattr(runner.mh, "check_stop_guard", lambda *_: None)
+    monkeypatch.setattr(runner.mh, "validate_public_zip_no_leakage", lambda *_: {"conditions.json": b"{}"})
+    monkeypatch.setattr(runner.mh, "sha256_file", lambda *_: "mock")
+    before = {p.relative_to(batch): p.read_bytes() for p in batch.rglob("*") if p.is_file()}
+    args = (batch, sealed, task, "raw_dsh", None, "mock")
+    if existing == "complete":
+        assert runner.run_single_task_variant(*args)["status"] == "skipped_already_done"
+    else:
+        with pytest.raises(FileExistsError):
+            runner.run_single_task_variant(*args)
+    assert {p.relative_to(batch): p.read_bytes() for p in batch.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("tier, cap", [("L1", 50), ("L2", 65), ("L3", 80)])
+def test_batch_request_cap_respects_lower_limits(tier, cap):
+    from multi_harness_runner_v2 import _effective_request_cap
+
+    for limit in (1, cap - 1, cap, cap + 1):
+        assert _effective_request_cap({"tier": tier, "model_requests_max": limit}) == min(limit, cap)
+    for invalid in (0, -1, False, 1.5):
+        with pytest.raises(ValueError):
+            _effective_request_cap({"tier": tier, "model_requests_max": invalid})

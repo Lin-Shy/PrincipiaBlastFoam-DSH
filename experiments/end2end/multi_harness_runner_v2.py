@@ -2,8 +2,8 @@
 """Unified Chapter 3 v2 Multi-Harness & Ablation Benchmark Runner on Linux.
 
 Supports all 4 main harnesses (`raw_dsh`, `claude_code`, `opencode`, `principia_v2`)
-and all 5 controlled ablation variants (`full_v2`, `no_coupled_smoke_prior`,
-`no_fsm_gate`, `no_simulation_cli`, `with_ch2_kg`, plus `no_thinking`):
+and the main ablation comparison (full_v2, no_coupled_smoke_prior, no_fsm_gate,
+no_simulation_cli, no_ch2_kg). Other switches are separate diagnostics.
   - Enforces identical Fail-Closed request caps (`L1=50, L2=65, L3=80`) and token accounting
     via `MultiHarnessGate` (`127.0.0.1` loopback supporting OpenAI & Anthropic protocols).
   - Enables `thinking: {"type": "enabled"}` on `deepseek-v4.1-flash` across all 4 harnesses
@@ -11,7 +11,7 @@ and all 5 controlled ablation variants (`full_v2`, `no_coupled_smoke_prior`,
   - Evaluates general baselines (`raw_dsh`, `claude_code`, `opencode`) without `simulation_cli`
     MCP, providing `runtime/CLUSTER_GUIDE.md` + transparent `/proc` & `ControlledHPCBridge`
     auditing so `scorer.py` receives authentic `operator_receipt.json` telemetry.
-  - Supports OS-level `eval_runner` UID process isolation (`sudo -n -u eval_runner`) as soon
+  - For general baselines only, supports OS-level `eval_runner` UID process isolation (`sudo -n -u eval_runner`) as soon
     as `deployment/isolation/setup_eval_runner_root.sh` has been executed once.
 """
 from __future__ import annotations
@@ -807,6 +807,15 @@ def assemble_v2_operator_receipt(
     }
 
 
+def _effective_request_cap(task_entry: dict[str, Any]) -> int:
+    """Honor a lower task limit without exceeding the registered tier ceiling."""
+    tier_cap = {"L1": 50, "L2": 65, "L3": 80}[task_entry["tier"]]
+    requested = task_entry["model_requests_max"]
+    if type(requested) is not int or requested < 1:
+        raise ValueError("Expected a positive integer model_requests_max")
+    return min(requested, tier_cap)
+
+
 def run_single_task_variant(
     batch_root: Path,
     sealed_out: Path,
@@ -822,13 +831,16 @@ def run_single_task_variant(
     vspec = VARIANT_SPECS[variant_name]
     task_id = task_entry["id"]
     tier = task_entry["tier"]
-    req_max = max(int(task_entry["model_requests_max"]), {"L1": 50, "L2": 65, "L3": 80}.get(tier, 50))
+    req_max = _effective_request_cap(task_entry)
     hpc_jobs_max = int(task_entry.get("hpc_jobs_max") or 0)
 
     sealed_zip = sealed_out / f"{task_id}_{variant_name}_sealed.zip"
     receipt_json = sealed_out / f"{task_id}_{variant_name}_operator_receipt.json"
     if sealed_zip.is_file() and receipt_json.is_file():
         return {"task_id": task_id, "variant": variant_name, "status": "skipped_already_done"}
+
+    if sealed_zip.exists() or receipt_json.exists():
+        raise FileExistsError(f"Incomplete sealed pair for {task_id}_{variant_name}. Preserve it and use a new batch root.")
 
     mh.check_stop_guard(batch_root)
     public_zip = batch_root / "dispatch" / f"{task_id}.zip"
@@ -840,10 +852,13 @@ def run_single_task_variant(
     run_under_eval_uid = bool(use_isolated_uid and not vspec["use_principia_domain"])
     runs_base = Path("/var/tmp/c3-eval-runs") if use_isolated_uid else (batch_root / "tasks")
     arm_dir = runs_base / f"{batch_root.name}_{task_id}_{variant_name}"
-    if arm_dir.exists():
-        if use_isolated_uid:
-            subprocess.run(["sudo", "-n", "-u", "eval_runner", "rm", "-rf", str(arm_dir)], check=False)
-        shutil.rmtree(arm_dir, ignore_errors=True)
+    host_ledger_dir = batch_root / "ledgers" / f"{task_id}_{variant_name}"
+    hpc_ledger = batch_root / "hpc_ledgers" / f"{task_id}_{variant_name}"
+    # A retry must never erase an earlier workspace or its request history.
+    for existing in (arm_dir, host_ledger_dir, hpc_ledger):
+        if existing.exists() or existing.is_symlink():
+            raise FileExistsError(f"Existing evidence at {existing}. Preserve it and use a new batch root.")
+    arm_dir.mkdir(parents=True, exist_ok=False)
 
     ws_dir = arm_dir / "workspace"
     (ws_dir / "case").mkdir(parents=True, exist_ok=True)
@@ -866,11 +881,6 @@ def run_single_task_variant(
                 bdest.parent.mkdir(parents=True, exist_ok=True)
                 bdest.write_bytes(content)
 
-    # Model ledger always stays owned by host `agent` outside workspace so tested CLI cannot tamper with it!
-    host_ledger_dir = batch_root / "ledgers" / f"{task_id}_{variant_name}"
-    if host_ledger_dir.exists():
-        shutil.rmtree(host_ledger_dir)
-
     fsm_hook = make_fsm_gateway_hook(arm_dir, reserve_turns=8, enabled=bool(vspec["fsm_gate"]))
     gate = MultiHarnessGate(
         root=host_ledger_dir,
@@ -890,8 +900,7 @@ def run_single_task_variant(
 
     if vspec["use_simulation_cli"]:
         if hpc_jobs_max > 0 and HPC_TEMPLATE.is_file():
-            hpc_ledger = batch_root / "hpc_ledgers" / f"{task_id}_{variant_name}"
-            hpc_ledger.mkdir(parents=True, exist_ok=True)
+            hpc_ledger.mkdir(parents=True, exist_ok=False)
             hpc_cfg_fp = arm_dir / "hpc-config.json"
             hpc_cfg_fp.write_text(json.dumps(build_hpc_config(tier, task_id, hpc_jobs_max, hpc_ledger), indent=2), encoding="utf-8")
             hpc_cfg_str = str(hpc_cfg_fp)
@@ -1166,14 +1175,15 @@ def run_single_task_variant(
 
     sealed_out.mkdir(parents=True, exist_ok=True)
     deliv_root = ws_dir / "delivery"
-    with zipfile.ZipFile(sealed_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(sealed_zip, "x", compression=zipfile.ZIP_DEFLATED) as zf:
         if deliv_root.is_dir():
             for fp in sorted(deliv_root.rglob("*")):
                 if fp.is_file() and not fp.is_symlink():
                     rel = "delivery/" + fp.relative_to(deliv_root).as_posix()
                     zf.writestr(rel, fp.read_bytes())
 
-    receipt_json.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with receipt_json.open("x", encoding="utf-8") as out:
+        out.write(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
 
     row = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

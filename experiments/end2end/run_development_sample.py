@@ -88,7 +88,7 @@ def prepare(run, cfg, host, remote, code):
         {"id": "llm-deepseek", "disabled": True},
         {"id": "llm-pi-ai", "config": {"providers": {"chapter3-xcm": {
             "api": cfg.get("CHAPTER3_API", "openai-completions"),
-            "apiKeyEnv": "PRINCIPIA_CHAPTER3_API_KEY", "baseURL": cfg.get("CHAPTER3_BASE_URL") or "https://xcmapi.org/v1",
+            "apiKeyEnv": "PRINCIPIA_CHAPTER3_API_KEY", "baseURL": cfg.get("CHAPTER3_BASE_URL") or "https://not-configured.invalid/v1",
             "models": [{"id": model, "contextWindow": int(cfg.get("CHAPTER3_CONTEXT_WINDOW") or 32768),
                         "maxTokens": int(cfg.get("CHAPTER3_MAX_OUTPUT_TOKENS") or 4096), "input": ["text"]}],
             "compat": {"thinkingFormat": "deepseek"}, "timeoutMs": 180000,

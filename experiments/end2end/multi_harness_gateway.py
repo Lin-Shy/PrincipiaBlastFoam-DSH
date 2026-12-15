@@ -426,9 +426,15 @@ class MultiHarnessGate:
         temperature: float | None = 0.0,
         fsm_hook: Callable[[dict[str, Any], int, int], dict[str, Any]] | None = None,
         retry_backoff_s: float = 1.5,
+        recover_length: bool = False,
+        max_upstream_attempts: int | None = None,
     ) -> None:
         if type(max_requests) is not int or max_requests < 1 or type(max_output_tokens) is not int or max_output_tokens < 1:
             raise ValueError("Positive integer limits required")
+        if max_upstream_attempts is not None and (type(max_upstream_attempts) is not int or max_upstream_attempts < 1):
+            raise ValueError("Positive integer attempt limit required")
+        self.max_upstream_attempts = max_upstream_attempts
+        self.recover_length = recover_length
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=False)
         self.model = model
@@ -439,7 +445,7 @@ class MultiHarnessGate:
         self.temperature = temperature
         self.fsm_hook = fsm_hook
         self.retry_backoff_s = float(retry_backoff_s)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.events: list[dict[str, Any]] = []
         self.closed = False
         self._consecutive_unknowns = 0
@@ -464,7 +470,45 @@ class MultiHarnessGate:
         return cleaned
 
     def call_openai_core(self, body: dict[str, Any], protocol: str = "openai") -> tuple[bytes, dict[str, Any]]:
+        # With recovery enabled never return a partial tool call, even if the provider
+        # supplied a tool ID. Regeneration starts from the last complete client turn.
         with self.lock:
+            raw, parsed = self._metered_request(body, protocol)
+            if not self.recover_length or parsed["finish_reason"] != "length":
+                return raw, parsed
+            previous = self.events[-1]
+            previous["delivery"] = "discarded_truncation"
+            self.save()
+            if self.closed or len(self.events) >= self.limit or self._attempts_exhausted():
+                raise PermissionError("truncated_no_remaining_budget")
+            recovery = dict(body)
+            messages = [dict(m) for m in body.get("messages", [])]
+            instruction = (
+                "Your previous output hit the length limit and was discarded. No partial action was applied. "
+                "Use a concise complete answer following the original format. If using tools, issue just "
+                "one complete tool call now. For a file, write one complete requested file at a time."
+            )
+            if messages and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
+                messages[0]["content"] += "\n" + instruction
+            else:
+                messages.insert(0, {"role": "system", "content": instruction})
+            recovery["messages"] = messages
+            raw, parsed = self._metered_request(recovery, protocol, previous["request"])
+            if parsed["finish_reason"] == "length":
+                self.events[-1]["delivery"] = "discarded_truncation"
+                self.save()
+                raise PermissionError("truncated_recovery_exhausted")
+            return raw, parsed
+
+    def _attempts_exhausted(self) -> bool:
+        return self.max_upstream_attempts is not None and (
+            sum(len(event["attempts"]) for event in self.events) >= self.max_upstream_attempts
+        )
+
+    def _metered_request(self, body: dict[str, Any], protocol: str, recovery_of: int | None = None):
+        with self.lock:
+            if self._attempts_exhausted():
+                raise PermissionError("upstream_attempt_limit")
             if self.closed:
                 raise PermissionError("gate_closed")
             if len(self.events) >= self.limit:
@@ -502,11 +546,14 @@ class MultiHarnessGate:
 
             row: dict[str, Any] = {
                 "request": req_idx,
+                "attempts": [],
                 "protocol": protocol,
                 "state": "reserved",
                 "start_unix": time.time(),
                 "usage": None,
             }
+            if recovery_of is not None:
+                row["recovery_of"] = recovery_of
             self.events.append(row)
             self.save()
             (self.root / f"request-{req_idx:04d}.json").write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
@@ -517,6 +564,12 @@ class MultiHarnessGate:
                 parsed: dict[str, Any] = {}
                 norm_u: dict[str, int] | None = None
                 for attempt in range(3):
+                    if self._attempts_exhausted():
+                        raise PermissionError("upstream_attempt_limit")
+                    # Logical quota is unchanged. Keep retry attempts separate from reported usage.
+                    event = {"attempt": attempt + 1, "start_unix": time.time(), "state": "pending"}
+                    row["attempts"].append(event)
+                    self.save()
                     try:
                         raw = self.forward(body)
                         (self.root / f"response-{req_idx:04d}.bin").write_bytes(raw)
@@ -524,6 +577,7 @@ class MultiHarnessGate:
                         norm_u = _normalize_usage(parsed.get("usage"))
                         if norm_u is None:
                             raise ValueError("provider usage missing or invalid")
+                        event.update(state="settled", end_unix=time.time())
                         break
                     except (
                         TimeoutError,
@@ -533,6 +587,8 @@ class MultiHarnessGate:
                         OSError,
                         ValueError,
                     ) as exc:
+                        event.update(state="unknown", error_type=type(exc).__name__, end_unix=time.time())
+                        self.save()
                         if isinstance(exc, urllib.error.HTTPError) and exc.code in {400, 401, 403, 404, 422}:
                             raise
                         last_exc = exc
@@ -542,7 +598,8 @@ class MultiHarnessGate:
                     assert last_exc is not None
                     raise last_exc
                 parsed["usage"] = norm_u
-                if parsed.get("reasoning_content") and parsed.get("tool_calls"):
+                row["finish_reason"] = parsed["finish_reason"]
+                if parsed.get("reasoning_content") and parsed.get("tool_calls") and parsed["finish_reason"] != "length":
                     for tc in parsed["tool_calls"]:
                         if tc.get("id"):
                             self._reasoning_by_tool_call_id[str(tc["id"])] = parsed["reasoning_content"]
@@ -553,6 +610,8 @@ class MultiHarnessGate:
                     self.closed = True
                 return raw, parsed
             except Exception as error:
+                if row["attempts"] and row["attempts"][-1]["state"] == "pending":
+                    row["attempts"][-1].update(state="unknown", error_type=type(error).__name__, end_unix=time.time())
                 row.update(state="unknown", error_type=type(error).__name__)
                 self._consecutive_unknowns += 1
                 if self._consecutive_unknowns >= 2:
@@ -566,6 +625,8 @@ class MultiHarnessGate:
         state = {
             "model": self.model,
             "max_requests": self.limit,
+            "recover_length": self.recover_length,
+            "max_upstream_attempts": self.max_upstream_attempts,
             "per_request_output_tokens": self.output,
             "thinking_enabled": self.thinking_enabled,
             "closed": self.closed,
