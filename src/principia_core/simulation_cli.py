@@ -205,6 +205,73 @@ def cell_count(case):
         return estimate_cells((case/"system/blockMeshDict").read_text())
     except (OSError,ValueError,UnicodeError):return None
 
+
+def _foundation_runtime(rt: dict, command: str) -> dict | None:
+    """Trust only opt-in stock builds, never a user-bin override or a version string alone.
+
+    SIMULATION_CLI_FOUNDATION_RUNTIME holds an operator-supplied JSON object
+    with version and program_sha256 (a mapping from solver to SHA-256).
+    Only the selected program and the environment script enter the task record.
+    """
+    try:
+        binding = json.loads(os.getenv("SIMULATION_CLI_FOUNDATION_RUNTIME", "{}"))
+        if not isinstance(binding, dict):
+            return None
+        version = str(binding.get("version"))
+        programs = binding.get("program_sha256")
+        if version not in ("9", "10") or rt.get("version") != version or not isinstance(programs, dict):
+            return None
+        expected = programs.get(command)
+        if not isinstance(expected, str) or not re.fullmatch("[0-9a-fA-F]{64}", expected):
+            return None
+        appbin = Path(rt["foam_appbin"])
+        exe = Path(rt["commands"][command])
+        if not appbin.is_absolute() or exe != appbin / command or exe.is_symlink():
+            return None
+        userbin = rt.get("foam_user_appbin")
+        if userbin and Path(userbin).resolve() == appbin.resolve():
+            return None
+        if not exe.is_file() or not os.access(exe, os.X_OK) or digest(exe) != expected.lower():
+            return None
+        return {"version": version, "executable": str(exe.resolve()), "sha256": expected.lower(),
+                "env_sha256": digest(rt["env_script"])}
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return None
+
+
+def _local_compatibility(case: Path, command: str, rt: dict, previous: dict | None = None) -> dict:
+    runtime = _foundation_runtime(rt, command)
+    if previous and previous.get("runtime") and previous["runtime"] != runtime:
+        reject("environment_missing", "Previously verified OpenFOAM runtime changed while staging.",
+               "Check the operator binding and plan a new task.")
+    if runtime is None:
+        return {"runtime": None, "status": "unverified", "errors": [],
+                "warnings": ["No verified stock Foundation binding. Use the native solver diagnostics."]}
+
+    # A user-supplied library could add model names to the stock selection table.
+    control = case / "system/controlDict"
+    try:
+        if control.is_file():
+            if control.stat().st_size > 262144:
+                raise ValueError("Large controlDict requires native verification.")
+            text = control.read_text(encoding="utf-8")
+            text = re.sub(r'\blibs\s*\(\s*"libforces\.so"\s*\)\s*;', "", text)
+            if re.search(r"#|\blibs\b|\$", text):
+                raise ValueError("Case extensions require native verification.")
+        elif (case / "system/controlDict.gz").exists():
+            raise ValueError("Compressed controlDict requires native verification.")
+    except (OSError, ValueError):
+        return {"runtime": runtime, "status": "unverified", "errors": [],
+                "warnings": ["Check controlDict and any extension libraries with the native solver."]}
+
+    from principia_core.openfoam_compatibility import check_openfoam_compatibility
+    report = check_openfoam_compatibility(case, command, runtime["version"])
+    if report["status"] == "invalid":
+        reject("unsupported", " ".join(report["errors"]),
+               f"Check {command} inputs for Foundation {runtime['version']}. No input was changed.")
+    return {**report, "runtime": runtime}
+
+
 class SimulationCLI:
     def __init__(self):
         self.root=Path(os.getenv("SIMULATION_CLI_STATE",str(APP/"outputs/simulation-cli"))).resolve()
@@ -307,10 +374,14 @@ class SimulationCLI:
             if cpus>grant.get("max_cpus",0) or memory>grant.get("max_memory_mib",0) or timeout_seconds>grant.get("max_seconds",0):
                 reject("resource_insufficient","Requested resources exceed HPC maintenance grant.")
             if command != "Allrun" and effective not in self.config.get("available_commands",[]):reject("environment_missing","Command missing from bound HPC runtime: "+effective)
-        return dict(command=command,args=args,case_path=str(case),resources=resources,timeout_seconds=timeout_seconds,location=chosen,
+        plan = dict(command=command,args=args,case_path=str(case),resources=resources,timeout_seconds=timeout_seconds,location=chosen,
             estimated_cells=cells,input_bytes=size,input_sha256=hashes,routing_reasons=reasons or ["within local bounds; executable/headroom available"],
             estimate="conservative rules; runtime uncalibrated; no learned estimator",software=_local_software_label(rt) if chosen=="local" else "Foundation 9 / bound blastFoam",
             available_disk_bytes=free,available_memory_bytes=mem)
+        if chosen == "local" and not args and command in ("icoFoam", "simpleFoam"):
+            plan["compatibility"] = _local_compatibility(case, command, rt)
+        return plan
+
     def execute(self,command,args,case_path,resources=None,timeout_seconds=DEFAULT_TIMEOUT_SECONDS,location="auto",dry_run=False,request_id=None):
         resources=resources or {}
         request=dict(command=command,args=args,case_path=case_path,resources=resources,timeout_seconds=timeout_seconds,location=location)
@@ -526,6 +597,9 @@ def worker(root,task_id):
         rt=discover_local_openfoam(service.openfoam_env)
         exe=rt["commands"].get(plan["command"])
         if not exe:reject("environment_missing","Local executable missing for command: "+plan["command"])
+        # Existing records retain their original execution contract.
+        if "compatibility" in plan and not plan["args"] and plan["command"] in ("icoFoam", "simpleFoam"):
+            t["compatibility"] = _local_compatibility(case, plan["command"], rt, plan["compatibility"])
         argv=[exe,*plan["args"]]
         shell="source "+shlex.quote(str(service.openfoam_env))+'\nexec "$@"'
         limits = local_process_limits(plan)

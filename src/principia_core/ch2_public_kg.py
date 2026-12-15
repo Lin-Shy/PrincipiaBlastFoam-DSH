@@ -1,9 +1,7 @@
-"""Opt-in Chapter 2 Source-Aware Knowledge Graph read-only public corpus retriever for Chapter 3 ablations.
+"""Read-only keyword retrieval over public manual, tutorial and rule excerpts.
 
-Strictly isolated from `chapter2-knowledge-qa` workspace and strictly bounded to public
-`BlastFoam_User_Guide` + upstream `blastFoam_tutorials` (`public_blastfoam_kg_snapshot.json`).
-Disabled by default (`PRINCIPIA_ENABLE_CH2_KG=0`); enabled only in the `+Ch2 KG` pilot and
-ablation variant to empirically measure cross-chapter retrieval ROI vs token/turn cost.
+The v2 professional configuration enables this interface. The no_ch2_kg
+variant and general baselines omit it. No online QA service is required.
 """
 from __future__ import annotations
 
@@ -26,7 +24,7 @@ def query_public_blastfoam_kg(
     solver_filter: str = "",
     top_k: int = 4,
 ) -> dict[str, Any]:
-    """Traverse public Source-Aware Knowledge Graph (conditional rules, manual nodes, upstream tutorials)."""
+    """Rank conditional rules, manual sections and tutorials by token overlap."""
     snap_p = Path(os.getenv("PRINCIPIA_CH2_KG_PATH", str(DEFAULT_KG_SNAPSHOT)))
     if not snap_p.is_file():
         snap_p = FALLBACK_KG_SNAPSHOT
