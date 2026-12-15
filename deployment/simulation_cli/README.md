@@ -74,3 +74,9 @@ Linux 证据根：`workspace/maintenance/simulation-cli-acceptance-20261123`。W
 2026-11-24默认请求调整：未指定资源时使用2 CPU、2048 MiB、60秒；部分指定时其余字段仍用此默认值，计划记录解析后的实际资源。4 CPU、4096 MiB、180秒上限及512 MiB系统余量不变，HPC授权与MPI限制不变。
 
 2026-11-24系统运行时迁移解耦：第3、4章求解栈统一锁定为系统级 Foundation OpenFOAM-9 + blastFoam（`/opt/OpenFOAM/env.sh`），解除对原私有 conda 2412 前缀的硬编码；本地 4 CPU / 4 GiB / 180 秒上限、512 MiB 内存余量与 2 CPU / 2 GiB / 60 秒默认请求保持不变。
+
+## 普通层流新任务的版本检查（开发态）
+
+新建本地任务中，无参数 icoFoam 和 simpleFoam 支持可选的 Foundation 9 或 10 静态检查。操作侧可以用 SIMULATION_CLI_FOUNDATION_RUNTIME 指定 JSON 对象，version 是主版本，program_sha256 是由程序名映射到已核对二进制文件 SHA-256 的对象。先独立验证安装包及其对应身份，再配置真实摘要。SIMULATION_CLI_OPENFOAM_ENV 必须使用与当前目录无关的环境脚本；从脚本所在位置或固定安装位置解析程序目录。研究侧 env10 仅在对应运行目录中有效，不直接用于该服务。
+
+实际发现的主版本、程序目录和文件哈希均符合显式绑定时，才对可判定的不兼容返回 unsupported。计划带有检查记录，worker 还会复查所选程序及环境脚本身份。未绑定、包含扩展、动态表达式或未确认的情况交原生程序，检查不校验所有库、模型系数或物理正确性。已有记录、特殊参数和集群路径保持原逻辑。测试见 tests/test_openfoam_compatibility.py、tests/test_simulation_cli_compatibility.py。未替换常驻部署。
