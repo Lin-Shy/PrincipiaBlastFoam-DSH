@@ -1,6 +1,6 @@
 # PrincipiaBlastFoam-DSH：第3章专业执行系统
 
-更新于 2026-12-12。源码开发、Git、依赖和agent运行均在Linux的agent账号完成；Windows只通过SSH下达命令和查看。开发工作区与已验收运行实例分开绑定版本，不自动部署或启动任务。
+源码开发、Git、依赖和agent运行均在Linux的agent账号完成；Windows只通过SSH下达命令和查看。开发工作区与已验收运行实例分开绑定版本，不自动部署或启动任务。
 
 ## 当前入口
 
@@ -21,12 +21,11 @@
 
 ## 当前研究入口
 
-第3章 v2.1 专业系统采用 ace6dc9，外部基线和四组消融沿用 12 月 3 日运行。版本、队列和工具记录范围不同，结果以工程交付为主。详见[执行与统计边界](experiments/end2end/README.md)。截至 2026-12-11，main 已推送至 ace6dc9。日常维护分支和已部署服务分别记录身份。
+第3章 v2.1 专业系统采用 ace6dc9，外部基线和四组消融沿用 12 月 3 日运行。版本、队列和工具记录范围不同，结果以工程交付为主。详见[执行与统计边界](experiments/end2end/README.md)。开发从 `main` 接续，已部署实例以部署清单为准。核验历史实验时使用对应批次登记的提交。
 
-## 迁移阶段的 Git 连接与恢复副本清理
+## Git 与工作区
 
-2026-11-23：GitHub读取、fetch和推送dry-run均验证通过，仓库专用Deploy key已启用写权限；没有实际推送代码或创建分支。收到用户明确确认后，已删除四个迁移恢复包和inactive raw目录，Windows完整恢复包仍保留。活动配置、集群凭据及原Git历史保持完整，pip check与DSH正常配置入口通过。本轮没有模型请求或仿真。
-
+在 Linux 应用仓库执行 `git status -sb`、`git worktree list` 和 `git log -1 --oneline`。核实 `origin/main` 前先获取远程状态。若无法连接，注明尚未核实的部分。只按本次授权范围提交和推送，禁止把旧连接验证记录当作当前授权。
 
 ## Current simulation command service (2026-11-23)
 
